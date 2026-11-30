@@ -4955,7 +4955,9 @@ elif page == "🚫 Cancelled Orders":
     co_filtered = co_visible
     if not co_locked_employee and co_active_tab != "All":
         co_filtered = [o for o in co_filtered if o["assigned_to"] == co_active_tab]
-    co_filtered.sort(key=lambda o: o["creation_date"], reverse=True)
+    # Newest additions first (the day they were uploaded), then newest Roadrunner order within that day,
+    # so today's upload is always at the top — whatever date Roadrunner created each order on.
+    co_filtered.sort(key=lambda o: (o["date_added"], o["creation_date"]), reverse=True)
 
     # Two plain lists: who still needs a message, and who has had one.
     co_to_msg = [o for o in co_filtered if not co_is_messaged(o)]

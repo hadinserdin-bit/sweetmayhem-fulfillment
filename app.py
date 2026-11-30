@@ -1042,6 +1042,66 @@ def load_cancelled_orders():
         })
     return orders
 
+# Roadrunner's date filter works on the date an order was CREATED — not on when it was delivered or
+# cancelled — and deliveries lag creation (median 2 days, 99% within 8, a few up to a month). So the
+# export has to reach back past the days you care about; overlapping the last export is harmless, since
+# orders already handled are skipped.
+RR_EXPORT_DAYS = 14        # how far back to export
+RR_EXPORT_LAG_DAYS = 8     # 99% of orders are delivered within this many days of being created
+RR_EXPORT_MAX_DAYS = 60    # never ask for more than this
+
+def rr_export_start(last_done=None):
+    """First creation date to export: 14 days back, or further if the last run was longer ago than that —
+    the last run's orders were created up to ~8 days before it, so start from there to leave no gap."""
+    today = date.today()
+    start = today - timedelta(days=RR_EXPORT_DAYS)
+    if last_done:
+        start = min(start, last_done - timedelta(days=RR_EXPORT_LAG_DAYS))
+    return max(start, today - timedelta(days=RR_EXPORT_MAX_DAYS))
+
+def rr_export_span(data, name):
+    """(first, last, rows): the creation dates a Roadrunner export covers, or None if unreadable."""
+    try:
+        f = io.BytesIO(data)
+        f.name = name
+        body = _read_roadrunner_table(f)
+        dates = pd.to_datetime(body["Creation Date"], errors="coerce").dropna()
+        rows = int((body["Order ID"].astype(str).str.strip() != "").sum())
+        return (dates.min().date(), dates.max().date(), rows) if len(dates) else None
+    except Exception:
+        return None
+
+def rr_date_hint(last_done=None):
+    """Shown above the uploader: which dates to set on Roadrunner before exporting."""
+    start, today = rr_export_start(last_done), date.today()
+    st.info(
+        f"**In Roadrunner, set the date filter to {start:%b} {start.day} – {today:%b} {today.day}** before exporting"
+        + (f" (your last run was {last_done:%b} {last_done.day}; orders delivered since then were created up to a week "
+           "before it, so the range starts earlier than that day)" if last_done else "")
+        + ". That filter uses the date each order was *created*, not when it was delivered or cancelled — so don't "
+        "start it from the last run's date. Overlapping your last export is fine: orders already handled are skipped.",
+        icon=":material/event:",
+    )
+
+def rr_file_check(file, last_done=None):
+    """Shown once a file is chosen: what dates it covers, and a warning if it looks too short."""
+    span = rr_export_span(file.getvalue(), file.name)
+    if not span:
+        return
+    first, last, n = span
+    today, rec_start = date.today(), rr_export_start(last_done)
+    st.caption(f"This file covers orders created {first:%b} {first.day} – {last:%b} {last.day} ({n} orders).")
+    if first > rec_start + timedelta(days=4):
+        st.warning(
+            f"This file starts on {first:%b} {first.day}. Orders created before that but delivered or cancelled "
+            f"recently are not in it. In Roadrunner set the date to **{rec_start:%b} {rec_start.day} – "
+            f"{today:%b} {today.day}** and upload it again.",
+            icon=":material/warning:",
+        )
+    if last < today - timedelta(days=1):
+        st.warning(f"This file ends on {last:%b} {last.day}, so newer orders are missing. Export up to today.",
+                   icon=":material/warning:")
+
 def co_status_is_cancelled(raw):
     return bool(re.search("cancel", str(raw or ""), re.IGNORECASE))
 
@@ -4858,7 +4918,15 @@ elif page == "🚫 Cancelled Orders":
     if is_admin:
         with st.expander("Upload today's Roadrunner export", icon=":material/upload:"):
             st.caption('.xlsx or .csv — the "Orders" export from the dashboard. Already-tracked orders are skipped automatically.')
+            try:
+                co_last_done = max((datetime.strptime(o["date_added"][:10], "%Y-%m-%d").date()
+                                    for o in co_orders if o["date_added"]), default=None)
+            except ValueError:
+                co_last_done = None
+            rr_date_hint(co_last_done)
             co_file = st.file_uploader("Roadrunner export", type=["xlsx", "xls", "csv"], label_visibility="collapsed")
+            if co_file is not None:
+                rr_file_check(co_file, co_last_done)
             # The uploaded file stays in the widget's state across the rerun
             # triggered below, so without this guard the same file would be
             # re-parsed and re-added in an infinite loop.
@@ -5244,11 +5312,17 @@ elif page == "✅ Mark Paid":
             icon=":material/history:",
         )
 
+    try:
+        mp_last_done = datetime.strptime(last_run["run_at"][:10], "%Y-%m-%d").date() if last_run else None
+    except ValueError:
+        mp_last_done = None
+    rr_date_hint(mp_last_done)
     mp_file = st.file_uploader("Roadrunner all-orders export (.xlsx or .csv)", type=["xlsx", "csv"], key="mp_file")
     if mp_file is None:
         for k in ("mp_check", "mp_results", "mp_out"):
             st.session_state.pop(k, None)
         st.stop()
+    rr_file_check(mp_file, mp_last_done)
 
     sig = f"{mp_file.name}:{mp_file.size}"
     try:

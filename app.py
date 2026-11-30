@@ -1188,6 +1188,25 @@ def shopify_mark_order_paid(order_gid):
     if errs:
         raise Exception("; ".join(e["message"] for e in errs))
 
+# Roadrunner's date filter works on the date an order was CREATED — not on when it was delivered or
+# cancelled — and deliveries lag creation (median 2 days, 99% within 8, a few up to a month). So the
+# export has to reach back past the days you care about; overlapping the last export is harmless, since
+# orders already handled are skipped.
+RR_EXPORT_DAYS = 14        # how far back to export
+RR_EXPORT_MIN_DAYS = 10    # a file starting later than this many days ago is probably missing orders
+
+def rr_export_span(data, name):
+    """(first, last, rows): the creation dates a Roadrunner export covers, or None if unreadable."""
+    try:
+        f = io.BytesIO(data)
+        f.name = name
+        body = _read_roadrunner_table(f)
+        dates = pd.to_datetime(body["Creation Date"], errors="coerce").dropna()
+        rows = int((body["Order ID"].astype(str).str.strip() != "").sum())
+        return (dates.min().date(), dates.max().date(), rows) if len(dates) else None
+    except Exception:
+        return None
+
 def rr_export_uploader(label, key, source, label_visibility="visible"):
     """The Roadrunner export is uploaded once per session and shared by Cancelled Orders and
     Mark Paid. Returns a fresh file-like (name, size) of the saved file, or None until one is
@@ -1204,16 +1223,40 @@ def rr_export_uploader(label, key, source, label_visibility="visible"):
             st.session_state.pop("rr_export", None)
             st.session_state["rr_export_gen"] = gen + 1   # a new uploader key, so the old file isn't re-picked up
             st.rerun()
+        span, today = saved.get("span"), date.today()
+        if span:
+            first, last, n = span
+            st.caption(f"This file covers orders created {first:%b} {first.day} – {last:%b} {last.day} ({n} orders).")
+            if first > today - timedelta(days=RR_EXPORT_MIN_DAYS):
+                st.warning(
+                    f"This file starts on {first:%b} {first.day}. Orders created before that but delivered or cancelled "
+                    f"recently are not in it. In Roadrunner set the date to **{(today - timedelta(days=RR_EXPORT_DAYS)):%b} "
+                    f"{(today - timedelta(days=RR_EXPORT_DAYS)).day} – {today:%b} {today.day}** and upload it again.",
+                    icon=":material/warning:",
+                )
+            if last < today - timedelta(days=1):
+                st.warning(
+                    f"This file ends on {last:%b} {last.day}, so newer orders are missing. Export up to today.",
+                    icon=":material/warning:",
+                )
         f = io.BytesIO(saved["bytes"])
         f.name, f.size = saved["name"], saved["size"]
         return f
+    _start = date.today() - timedelta(days=RR_EXPORT_DAYS)
+    st.info(
+        f"**In Roadrunner, set the date filter to {_start:%b} {_start.day} – {date.today():%b} {date.today().day}** "
+        f"({RR_EXPORT_DAYS} days back) before exporting. That filter uses the date each order was *created*, not when it "
+        "was delivered or cancelled, and deliveries can take a week or more — a shorter range misses them. "
+        "Overlapping your last export is fine: orders already handled are skipped.",
+        icon=":material/event:",
+    )
     up = st.file_uploader(label, type=["xlsx", "xls", "csv"], key=f"{key}_up_{gen}", label_visibility=label_visibility)
     if up is None:
         return None
     data = up.getvalue()
     st.session_state["rr_export"] = {
         "name": up.name, "size": len(data), "bytes": data, "source": source,
-        "at": datetime.now().strftime("%H:%M"),
+        "at": datetime.now().strftime("%H:%M"), "span": rr_export_span(data, up.name),
     }
     st.rerun()
 

@@ -845,7 +845,7 @@ CO_DEFAULT_TEMPLATE_COUPON = "Hi {firstname}, this is {employee} 👋 Use code \
 CO_COLUMNS = [
     "Order ID", "Reference ID", "Customer Name", "Phone", "Address", "Note",
     "USD Price", "Delivery USD", "Total USD", "Payment Status", "Creation Date",
-    "Assigned To", "Stage", "Outcome", "Notes", "Date Added",
+    "Assigned To", "Stage", "Outcome", "Notes", "Date Added", "Stage Sent At",
 ]
 CO_SETTINGS_COLUMNS = [
     "Employee1", "Employee1Weight", "Employee2", "Employee2Weight",
@@ -862,11 +862,19 @@ def _cancelled_orders_spreadsheet():
 def get_co_ws():
     sh = _cancelled_orders_spreadsheet()
     try:
-        return sh.worksheet(CANCELLED_ORDERS_TAB)
+        ws = sh.worksheet(CANCELLED_ORDERS_TAB)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=CANCELLED_ORDERS_TAB, rows=1000, cols=len(CO_COLUMNS))
         ws.append_row(CO_COLUMNS)
         return ws
+    # Older sheets lack the newest column ("Stage Sent At"): add it once per app start.
+    have = len(ws.row_values(1))
+    if have < len(CO_COLUMNS):
+        if ws.col_count < len(CO_COLUMNS):
+            ws.add_cols(len(CO_COLUMNS) - ws.col_count)
+        for col in range(have + 1, len(CO_COLUMNS) + 1):
+            ws.update_cell(1, col, CO_COLUMNS[col - 1])
+    return ws
 
 @st.cache_resource
 @_resilient_google_call
@@ -1030,6 +1038,8 @@ def load_cancelled_orders():
             "outcome": _g(13) or None,
             "notes": _g(14),
             "date_added": _g(15),
+            # When this step's message/call was sent (empty = still to do). Cleared when the order moves on.
+            "sent_at": _g(16),
         })
     return orders
 
@@ -1260,7 +1270,7 @@ def add_cancelled_orders_batch(records, settings):
 
 def update_co_order(row, **fields):
     ws = get_co_ws()
-    col_map = {"assigned_to": 12, "stage": 13, "outcome": 14, "notes": 15}
+    col_map = {"assigned_to": 12, "stage": 13, "outcome": 14, "notes": 15, "sent_at": 17}
     updates = []
     for key, value in fields.items():
         updates.append({"range": gspread.utils.rowcol_to_a1(row, col_map[key]), "values": [[value]]})
@@ -1278,23 +1288,55 @@ def update_co_order(row, **fields):
     patches.setdefault(row, {}).update(fields)
 
 def co_no_reply(row, stage):
-    """No answer at this step: on to the next one, or lost after the last."""
+    """No answer at this step: on to the next one (still to do there), or lost after the last."""
     idx = CO_STAGE_ORDER.index(stage)
     if idx < len(CO_STAGE_ORDER) - 1:
-        update_co_order(row, stage=CO_STAGE_ORDER[idx + 1])
+        update_co_order(row, stage=CO_STAGE_ORDER[idx + 1], sent_at="")
     else:
         update_co_order(row, outcome="lost")
+
+def co_mark_sent(rows):
+    """Marks these orders' current step as sent: they move from 'To do' to 'Waiting for reply'."""
+    if not rows:
+        return
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    get_co_ws().batch_update([
+        {"range": gspread.utils.rowcol_to_a1(r, 17), "values": [[now]]} for r in rows
+    ])
+    patches = st.session_state.setdefault("co_local_patches", {})
+    for r in rows:
+        patches.setdefault(r, {}).update(sent_at=now)
+
+def co_mark_old_sent(orders):
+    """One-time catch-up: marks orders as sent on the day they were added (09:00)."""
+    if not orders:
+        return
+    get_co_ws().batch_update([
+        {"range": gspread.utils.rowcol_to_a1(o["row"], 17), "values": [[f"{o['date_added']} 09:00"]]} for o in orders
+    ])
+    patches = st.session_state.setdefault("co_local_patches", {})
+    for o in orders:
+        patches.setdefault(o["row"], {}).update(sent_at=f"{o['date_added']} 09:00")
+
+def co_ago(ts):
+    """'today', 'yesterday', '3 days ago' for a 'YYYY-MM-DD HH:MM' timestamp."""
+    try:
+        days = (datetime.now().date() - datetime.strptime(ts[:10], "%Y-%m-%d").date()).days
+    except ValueError:
+        return ""
+    return "today" if days <= 0 else "yesterday" if days == 1 else f"{days} days ago"
 
 def update_co_orders_stage(rows, stage):
     """Moves several orders to the same follow-up stage in ONE sheet write."""
     if not rows:
         return
-    get_co_ws().batch_update([
-        {"range": gspread.utils.rowcol_to_a1(r, 13), "values": [[stage]]} for r in rows
-    ])
+    get_co_ws().batch_update(
+        [{"range": gspread.utils.rowcol_to_a1(r, 13), "values": [[stage]]} for r in rows]
+        + [{"range": gspread.utils.rowcol_to_a1(r, 17), "values": [[""]]} for r in rows]
+    )
     patches = st.session_state.setdefault("co_local_patches", {})
     for r in rows:
-        patches.setdefault(r, {}).update(stage=stage)
+        patches.setdefault(r, {}).update(stage=stage, sent_at="")
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -4915,6 +4957,18 @@ elif page == "🚫 Cancelled Orders":
                     st.success(f"Rebalanced {len(co_untouched)} untouched order(s): {co_bits}")
                     st.rerun()
 
+            # One-time catch-up for orders messaged before "Waiting for reply" existed.
+            co_old_unsent = [o for o in co_orders if not o["outcome"] and o["stage"] == "wa1" and not o["sent_at"]
+                             and o["date_added"] and o["date_added"] < datetime.now().strftime("%Y-%m-%d")]
+            if co_old_unsent and st.button(
+                f"Mark {len(co_old_unsent)} earlier 1st-WhatsApp order(s) as sent", use_container_width=True,
+                help="Orders added before today that are still in 1st WhatsApp: treated as already messaged, so "
+                     "they move to \"Waiting for reply\". Each can be put back from its card.",
+            ):
+                co_mark_old_sent(co_old_unsent)
+                st.success(f"{len(co_old_unsent)} order(s) moved to Waiting for reply.")
+                st.rerun()
+
     st.markdown("")
 
     if not co_locked_employee:
@@ -4934,9 +4988,14 @@ elif page == "🚫 Cancelled Orders":
     def _co_view_of(o):
         return o["outcome"] if o["outcome"] in ("recovered", "lost") else o["stage"]
     co_view_names = {"wa1": "1st WhatsApp", "call": "Call", "coupon": "Coupon", "recovered": "Recovered", "lost": "Lost"}
-    co_view_counts = {v: sum(1 for o in co_filtered if _co_view_of(o) == v) for v in co_view_names}
-    # The counts are part of each tab's label, so when an order moves Streamlit sees a "new" radio
-    # and resets it to the first tab — remember the pick ourselves and put it back every run.
+    # A step's tab counts what still needs doing; orders already messaged/called and waiting for a reply
+    # sit in a second "Waiting for reply" list, so a new batch never mixes with the ones already sent.
+    co_view_counts = {
+        v: sum(1 for o in co_filtered if _co_view_of(o) == v and not (v in CO_STAGE_ORDER and o["sent_at"]))
+        for v in co_view_names
+    }
+    # The counts are part of each label, so when an order moves Streamlit sees a "new" radio and
+    # resets it to the first option — remember the pick ourselves and put it back every run.
     if st.session_state.get("co_view_keep") not in co_view_names:
         st.session_state["co_view_keep"] = "wa1"
     st.session_state["co_view"] = st.session_state["co_view_keep"]
@@ -4945,7 +5004,23 @@ elif page == "🚫 Cancelled Orders":
         format_func=lambda v: f"{co_view_names[v]} ({co_view_counts[v]})",
         on_change=lambda: st.session_state.__setitem__("co_view_keep", st.session_state["co_view"]),
     )
-    co_shown = [o for o in co_filtered if _co_view_of(o) == co_view]
+    co_sub = "todo"
+    if co_view in CO_STAGE_ORDER:
+        co_stage_orders = [o for o in co_filtered if _co_view_of(o) == co_view]
+        co_todo = [o for o in co_stage_orders if not o["sent_at"]]
+        co_waiting = sorted((o for o in co_stage_orders if o["sent_at"]), key=lambda o: o["sent_at"])
+        co_sub_names = {"todo": f"To do ({len(co_todo)})", "waiting": f"Waiting for reply ({len(co_waiting)})"}
+        if st.session_state.get("co_sub_keep") not in co_sub_names:
+            st.session_state["co_sub_keep"] = "todo"
+        st.session_state["co_sub"] = st.session_state["co_sub_keep"]
+        co_sub = st.radio(
+            "Sent?", list(co_sub_names), horizontal=True, label_visibility="collapsed", key="co_sub",
+            format_func=co_sub_names.get,
+            on_change=lambda: st.session_state.__setitem__("co_sub_keep", st.session_state["co_sub"]),
+        )
+        co_shown = co_todo if co_sub == "todo" else co_waiting
+    else:
+        co_shown = [o for o in co_filtered if _co_view_of(o) == co_view]
 
     if co_filtered:
         co_tsv = ["Order ID\tCustomer\tPhone\tAmount USD\tPayment\tCreated\tAddress\tItems\tFollow-up\tCoupon\tNotes"]
@@ -4969,25 +5044,36 @@ elif page == "🚫 Cancelled Orders":
             "No cancellations tracked yet — ask an admin to upload today's export."
         )
     elif not co_shown:
-        st.info({
-            "wa1": "No one is waiting for a first WhatsApp.", "call": "No one is waiting for a call.",
-            "coupon": "No one is waiting for a coupon message.", "recovered": "Nothing recovered yet.",
-            "lost": "Nothing lost.",
-        }[co_view])
+        if co_view in CO_STAGE_ORDER:
+            co_nothing = {"wa1": "No one still needs a first WhatsApp.", "call": "No one still needs a call.",
+                          "coupon": "No one still needs a coupon message."}[co_view]
+            if co_sub == "waiting":
+                co_nothing = "No one is waiting for a reply at this step."
+            elif co_waiting:
+                co_nothing += f" {len(co_waiting)} are waiting for a reply — see \"Waiting for reply\"."
+            st.info(co_nothing)
+        else:
+            st.info({"recovered": "Nothing recovered yet.", "lost": "Nothing lost."}[co_view])
     else:
-        # After a batch of messages/calls, move them all on with one click instead of one per order.
-        if co_view in ("wa1", "call") and len(co_shown) > 1:
-            co_next_stage = CO_STAGE_ORDER[CO_STAGE_ORDER.index(co_view) + 1]
+        # After a batch, one click instead of one per order.
+        if co_view in CO_STAGE_ORDER and len(co_shown) > 1:
             bk1, bk2 = st.columns([3, 2], vertical_alignment="center")
-            co_bulk_ok = bk1.checkbox(
-                f"I've {'sent the WhatsApp to' if co_view == 'wa1' else 'called'} all {len(co_shown)} below and none replied",
-                key=f"co_bulk_ok_{co_view}_{len(co_shown)}",
-            )
-            bk2.button(
-                f"Move all {len(co_shown)} to {co_view_names[co_next_stage]}", icon=":material/fast_forward:",
-                key=f"co_bulk_btn_{co_view}", disabled=not co_bulk_ok, use_container_width=True,
-                on_click=update_co_orders_stage, args=([o["row"] for o in co_shown], co_next_stage),
-            )
+            if co_sub == "todo":
+                co_did = {"wa1": "sent the WhatsApp to", "call": "called", "coupon": "sent the coupon to"}[co_view]
+                co_bulk_ok = bk1.checkbox(f"I've {co_did} all {len(co_shown)} below", key=f"co_bulk_ok_{co_view}_{len(co_shown)}_t")
+                bk2.button(
+                    f"Mark all {len(co_shown)} as sent", icon=":material/done_all:", key=f"co_bulk_sent_{co_view}",
+                    disabled=not co_bulk_ok, use_container_width=True,
+                    on_click=co_mark_sent, args=([o["row"] for o in co_shown],),
+                )
+            elif co_view != CO_STAGE_ORDER[-1]:
+                co_next_stage = CO_STAGE_ORDER[CO_STAGE_ORDER.index(co_view) + 1]
+                co_bulk_ok = bk1.checkbox(f"None of these {len(co_shown)} replied", key=f"co_bulk_ok_{co_view}_{len(co_shown)}_w")
+                bk2.button(
+                    f"Move all {len(co_shown)} to {co_view_names[co_next_stage]}", icon=":material/fast_forward:",
+                    key=f"co_bulk_btn_{co_view}", disabled=not co_bulk_ok, use_container_width=True,
+                    on_click=update_co_orders_stage, args=([o["row"] for o in co_shown], co_next_stage),
+                )
         for o in co_shown:
             with st.container(border=True, key=f"co_card_{o['row']}"):
                 cc1, cc2, cc3 = st.columns([1.6, 2.6, 1.4])
@@ -5014,6 +5100,9 @@ elif page == "🚫 Cancelled Orders":
                     if o["outcome"]:
                         co_pill_cls = "rr-pill-green" if o["outcome"] == "recovered" else "rr-pill-red"
                         co_label = "✓ Recovered" if o["outcome"] == "recovered" else "✕ Lost"
+                    elif o["sent_at"]:
+                        co_pill_cls = "rr-pill-blue"
+                        co_label = f"{CO_STAGE_LABELS[o['stage']]} · sent {co_ago(o['sent_at'])}"
                     else:
                         co_pill_cls = "rr-pill-amber"
                         co_label = CO_STAGE_LABELS[o["stage"]]
@@ -5040,16 +5129,28 @@ elif page == "🚫 Cancelled Orders":
                             st.link_button(co_wa_label, co_wa_link(o["phone"], co_text), use_container_width=True)
                         else:
                             st.caption("No phone")
-                    with ac2:
-                        st.button("Recovered", key=f"co_yes_{o['row']}", use_container_width=True,
-                                  on_click=update_co_order, args=(o["row"],), kwargs={"outcome": "recovered"})
-                    with ac3:
-                        st.button(
-                            "No reply" if co_stage != CO_STAGE_ORDER[-1] else "Lost", key=f"co_no_{o['row']}",
-                            use_container_width=True, on_click=co_no_reply, args=(o["row"], co_stage),
-                            help="Didn't answer — move to the next step" if co_stage != CO_STAGE_ORDER[-1]
-                            else "Didn't answer the coupon either — mark as lost",
-                        )
+                    if not o["sent_at"]:
+                        # Still to do: after sending, mark it sent so it moves to "Waiting for reply".
+                        with ac2:
+                            st.button("Mark sent", key=f"co_sent_{o['row']}", use_container_width=True, type="primary",
+                                      on_click=co_mark_sent, args=([o["row"]],),
+                                      help="Done — now waiting for her reply")
+                        with ac3:
+                            st.button("Recovered", key=f"co_yes_{o['row']}", use_container_width=True,
+                                      on_click=update_co_order, args=(o["row"],), kwargs={"outcome": "recovered"})
+                    else:
+                        with ac2:
+                            st.button("Recovered", key=f"co_yes_{o['row']}", use_container_width=True,
+                                      on_click=update_co_order, args=(o["row"],), kwargs={"outcome": "recovered"})
+                        with ac3:
+                            st.button(
+                                "No reply" if co_stage != CO_STAGE_ORDER[-1] else "Lost", key=f"co_no_{o['row']}",
+                                use_container_width=True, on_click=co_no_reply, args=(o["row"], co_stage),
+                                help="Didn't answer — move to the next step" if co_stage != CO_STAGE_ORDER[-1]
+                                else "Didn't answer the coupon either — mark as lost",
+                            )
+                        st.button("↩ Not actually sent — put back in To do", key=f"co_unsent_{o['row']}",
+                                  type="tertiary", on_click=update_co_order, args=(o["row"],), kwargs={"sent_at": ""})
                 co_notes = st.text_input(
                     "Notes", value=o["notes"], key=f"co_notes_{o['row']}",
                     label_visibility="collapsed", placeholder="Call notes…",

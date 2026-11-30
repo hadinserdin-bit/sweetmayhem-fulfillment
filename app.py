@@ -19,6 +19,7 @@ import math
 import re
 import html as html_lib
 import functools
+import inspect
 import secrets
 import time
 import uuid
@@ -1317,6 +1318,13 @@ def co_mark_old_sent(orders):
     patches = st.session_state.setdefault("co_local_patches", {})
     for o in orders:
         patches.setdefault(o["row"], {}).update(sent_at=f"{o['date_added']} 09:00")
+
+# Newer Streamlit lets st.link_button run a callback when it's clicked. Then pressing "Send WhatsApp"
+# opens the chat AND marks the order as sent, with no extra click. Older versions can't, so the card
+# keeps a "Mark sent" button as the way to do it (the app checks which one it's running on).
+_LINK_PARAMS = inspect.signature(st.link_button).parameters
+CO_LINK_AUTOSENT = "on_click" in _LINK_PARAMS
+CO_LINK_HAS_KEY = "key" in _LINK_PARAMS
 
 def co_ago(ts):
     """'today', 'yesterday', '3 days ago' for a 'YYYY-MM-DD HH:MM' timestamp."""
@@ -5126,15 +5134,23 @@ elif page == "🚫 Cancelled Orders":
                             else:
                                 co_text = co_fill_template(co_settings["wa_template_coupon"], o, co_settings)
                                 co_wa_label = "💬 Send coupon"
-                            st.link_button(co_wa_label, co_wa_link(o["phone"], co_text), use_container_width=True)
+                            co_link_kw = {}
+                            if CO_LINK_AUTOSENT and not o["sent_at"]:
+                                # Still to do: opening the chat counts as sending it. (Waiting orders: plain link.)
+                                co_link_kw = {"on_click": co_mark_sent, "args": ([o["row"]],)}
+                                if CO_LINK_HAS_KEY:
+                                    co_link_kw["key"] = f"co_wa_{o['row']}"
+                            st.link_button(co_wa_label, co_wa_link(o["phone"], co_text), use_container_width=True, **co_link_kw)
                         else:
                             st.caption("No phone")
                     if not o["sent_at"]:
                         # Still to do: after sending, mark it sent so it moves to "Waiting for reply".
                         with ac2:
-                            st.button("Mark sent", key=f"co_sent_{o['row']}", use_container_width=True, type="primary",
+                            st.button("Mark sent", key=f"co_sent_{o['row']}", use_container_width=True,
+                                      type="secondary" if CO_LINK_AUTOSENT else "primary",
                                       on_click=co_mark_sent, args=([o["row"]],),
-                                      help="Done — now waiting for her reply")
+                                      help=("Already messaged her some other way? Marks it as sent." if CO_LINK_AUTOSENT
+                                            else "Done — now waiting for her reply"))
                         with ac3:
                             st.button("Recovered", key=f"co_yes_{o['row']}", use_container_width=True,
                                       on_click=update_co_order, args=(o["row"],), kwargs={"outcome": "recovered"})

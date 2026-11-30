@@ -19,6 +19,7 @@ import math
 import re
 import html as html_lib
 import functools
+import inspect
 import secrets
 import time
 import uuid
@@ -839,13 +840,12 @@ CANCELLED_ORDERS_SHEET_ID = "14avUX9udcZ4CYDGOUTI8omKpAOlBeotfV_ONCToO-Pk"
 CANCELLED_ORDERS_TAB = "Cancelled Orders"
 CANCELLED_ORDERS_SETTINGS_TAB = "Settings"
 CO_STAGE_ORDER = ["wa1", "call", "coupon"]
-CO_STAGE_LABELS = {"wa1": "1st WhatsApp", "call": "WhatsApp call", "coupon": "Coupon WhatsApp"}
 CO_DEFAULT_TEMPLATE_1 = "Hi {firstname}, this is {employee} 👋 I noticed that you cancelled your order for {items} (total {total}) — can you tell me what's the problem?"
 CO_DEFAULT_TEMPLATE_COUPON = "Hi {firstname}, this is {employee} 👋 Use code \"{code}\" for {percent}% off, the code is valid for 72 hours!"
 CO_COLUMNS = [
     "Order ID", "Reference ID", "Customer Name", "Phone", "Address", "Note",
     "USD Price", "Delivery USD", "Total USD", "Payment Status", "Creation Date",
-    "Assigned To", "Stage", "Outcome", "Notes", "Date Added",
+    "Assigned To", "Stage", "Outcome", "Notes", "Date Added", "Messaged At",
 ]
 CO_SETTINGS_COLUMNS = [
     "Employee1", "Employee1Weight", "Employee2", "Employee2Weight",
@@ -862,11 +862,19 @@ def _cancelled_orders_spreadsheet():
 def get_co_ws():
     sh = _cancelled_orders_spreadsheet()
     try:
-        return sh.worksheet(CANCELLED_ORDERS_TAB)
+        ws = sh.worksheet(CANCELLED_ORDERS_TAB)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=CANCELLED_ORDERS_TAB, rows=1000, cols=len(CO_COLUMNS))
         ws.append_row(CO_COLUMNS)
         return ws
+    # Older sheets lack the newest column ("Messaged At"): add it once per app start.
+    have = len(ws.row_values(1))
+    if have < len(CO_COLUMNS):
+        if ws.col_count < len(CO_COLUMNS):
+            ws.add_cols(len(CO_COLUMNS) - ws.col_count)
+        for col in range(have + 1, len(CO_COLUMNS) + 1):
+            ws.update_cell(1, col, CO_COLUMNS[col - 1])
+    return ws
 
 @st.cache_resource
 @_resilient_google_call
@@ -1030,6 +1038,7 @@ def load_cancelled_orders():
             "outcome": _g(13) or None,
             "notes": _g(14),
             "date_added": _g(15),
+            "sent_at": _g(16),   # when she messaged this customer (empty = not yet)
         })
     return orders
 
@@ -1289,7 +1298,7 @@ def add_cancelled_orders_batch(records, settings):
 
 def update_co_order(row, **fields):
     ws = get_co_ws()
-    col_map = {"assigned_to": 12, "stage": 13, "outcome": 14, "notes": 15}
+    col_map = {"assigned_to": 12, "stage": 13, "outcome": 14, "notes": 15, "sent_at": 17}
     updates = []
     for key, value in fields.items():
         updates.append({"range": gspread.utils.rowcol_to_a1(row, col_map[key]), "values": [[value]]})
@@ -1306,16 +1315,50 @@ def update_co_order(row, **fields):
     patches = st.session_state.setdefault("co_local_patches", {})
     patches.setdefault(row, {}).update(fields)
 
-def update_co_orders_stage(rows, stage):
-    """Moves several orders to the same follow-up stage in ONE sheet write."""
+# An order is "messaged" once she has sent the WhatsApp. Orders from the old call / coupon follow-up
+# steps, and ones already marked recovered or lost, count as messaged too: they were contacted before.
+def co_is_messaged(o):
+    return bool(o["sent_at"]) or bool(o["outcome"]) or o["stage"] != "wa1"
+
+def co_mark_messaged(rows):
+    """Marks these orders as messaged (one sheet write)."""
     if not rows:
         return
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
     get_co_ws().batch_update([
-        {"range": gspread.utils.rowcol_to_a1(r, 13), "values": [[stage]]} for r in rows
+        {"range": gspread.utils.rowcol_to_a1(r, 17), "values": [[now]]} for r in rows
     ])
     patches = st.session_state.setdefault("co_local_patches", {})
     for r in rows:
-        patches.setdefault(r, {}).update(stage=stage)
+        patches.setdefault(r, {}).update(sent_at=now)
+
+def co_put_back(row):
+    """Back to 'To message' — also clears any old follow-up stage or outcome."""
+    update_co_order(row, stage="wa1", outcome="", sent_at="")
+
+def co_ago(ts):
+    """'today', 'yesterday', '3 days ago' for a 'YYYY-MM-DD HH:MM' timestamp."""
+    try:
+        days = (datetime.now().date() - datetime.strptime(ts[:10], "%Y-%m-%d").date()).days
+    except ValueError:
+        return ""
+    return "today" if days <= 0 else "yesterday" if days == 1 else f"{days} days ago"
+
+def co_added_label(d):
+    """'today', 'yesterday' or 'Nov 27' for a 'YYYY-MM-DD' date (empty if unknown)."""
+    try:
+        day = datetime.strptime((d or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    days = (datetime.now().date() - day).days
+    return "today" if days == 0 else "yesterday" if days == 1 else day.strftime("%b %d").replace(" 0", " ")
+
+# Newer Streamlit lets st.link_button run a callback when it's clicked: then "Send WhatsApp" opens the
+# chat AND marks the order as messaged in one click. Older versions can't, so the card keeps a
+# "Mark messaged" button (the app checks which one it's running on).
+_LINK_PARAMS = inspect.signature(st.link_button).parameters
+CO_LINK_AUTOSENT = "on_click" in _LINK_PARAMS
+CO_LINK_HAS_KEY = "key" in _LINK_PARAMS
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -4830,20 +4873,14 @@ elif page == "🚫 Cancelled Orders":
 
     co_visible = [o for o in co_orders if (not co_locked_employee or o["assigned_to"] == co_locked_employee)]
 
-    co_total_usd = sum(o["total_usd"] for o in co_visible)
-    co_recovered = [o for o in co_visible if o["outcome"] == "recovered"]
-    co_lost = [o for o in co_visible if o["outcome"] == "lost"]
-    co_open = [o for o in co_visible if not o["outcome"]]
     co_today = datetime.now().strftime("%Y-%m-%d")
     co_added_today = [o for o in co_visible if o["date_added"] == co_today]
-    co_rate = round(len(co_recovered) / len(co_visible) * 100) if co_visible else 0
+    co_todo_all = [o for o in co_visible if not co_is_messaged(o)]
 
-    ct1, ct2, ct3, ct4, ct5 = st.columns(5)
+    ct1, ct2, ct3 = st.columns(3)
     ct1.markdown(f'<div class="stat"><p class="num">{len(co_added_today)}</p><p class="lbl">Added today · ${sum(o["total_usd"] for o in co_added_today):,.2f} at risk</p></div>', unsafe_allow_html=True)
-    ct2.markdown(f'<div class="stat"><p class="num">{len(co_visible)}</p><p class="lbl">Tracked total · ${co_total_usd:,.2f} cumulative</p></div>', unsafe_allow_html=True)
-    ct3.markdown(f'<div class="stat"><p class="num" style="color:var(--rr-red)">{len(co_open)}</p><p class="lbl">Open / in progress</p></div>', unsafe_allow_html=True)
-    ct4.markdown(f'<div class="stat"><p class="num" style="color:#227A55">{len(co_recovered)}</p><p class="lbl">Recovered · {co_rate}% save rate</p></div>', unsafe_allow_html=True)
-    ct5.markdown(f'<div class="stat"><p class="num" style="color:#B03A3A">{len(co_lost)}</p><p class="lbl">Lost · ${sum(o["total_usd"] for o in co_lost):,.2f} gone</p></div>', unsafe_allow_html=True)
+    ct2.markdown(f'<div class="stat"><p class="num" style="color:var(--rr-red)">{len(co_todo_all)}</p><p class="lbl">To message · ${sum(o["total_usd"] for o in co_todo_all):,.2f}</p></div>', unsafe_allow_html=True)
+    ct3.markdown(f'<div class="stat"><p class="num" style="color:#227A55">{len(co_visible) - len(co_todo_all)}</p><p class="lbl">Messaged</p></div>', unsafe_allow_html=True)
 
     st.markdown("")
 
@@ -4924,7 +4961,7 @@ elif page == "🚫 Cancelled Orders":
                     st.rerun()
 
             if st.button("↻ Rebalance untouched orders", use_container_width=True):
-                co_untouched = [o for o in co_orders if not o["outcome"] and o["stage"] == "wa1"]
+                co_untouched = [o for o in co_orders if not co_is_messaged(o)]
                 if not co_untouched:
                     st.info("Nothing untouched to rebalance.")
                 else:
@@ -4953,29 +4990,36 @@ elif page == "🚫 Cancelled Orders":
     co_filtered = co_visible
     if not co_locked_employee and co_active_tab != "All":
         co_filtered = [o for o in co_filtered if o["assigned_to"] == co_active_tab]
-    co_filtered.sort(key=lambda o: o["creation_date"], reverse=True)
+    # Newest additions first (the day they were uploaded), then newest Roadrunner order within that day,
+    # so today's upload is always at the top — whatever date Roadrunner created each order on.
+    co_filtered.sort(key=lambda o: (o["date_added"], o["creation_date"]), reverse=True)
 
-    # One tab per step, so support works a step at a time instead of scanning
-    # one long list: every order sits in exactly one tab, and acting on it
-    # moves it to the next, so each tab doubles as a to-do list.
-    def _co_view_of(o):
-        return o["outcome"] if o["outcome"] in ("recovered", "lost") else o["stage"]
-    co_view_names = {"wa1": "1st WhatsApp", "call": "Call", "coupon": "Coupon", "recovered": "Recovered", "lost": "Lost"}
-    co_view_counts = {v: sum(1 for o in co_filtered if _co_view_of(o) == v) for v in co_view_names}
+    # Two plain lists: who still needs a message, and who has had one.
+    co_to_msg = [o for o in co_filtered if not co_is_messaged(o)]
+    co_msgd = sorted((o for o in co_filtered if co_is_messaged(o)),
+                     key=lambda o: (o["sent_at"] or o["date_added"], o["row"]), reverse=True)
+    co_view_names = {"todo": f"To message ({len(co_to_msg)})", "done": f"Messaged ({len(co_msgd)})"}
+    # The counts are part of each label, so when an order moves Streamlit sees a "new" radio and resets it
+    # to the first option — remember the pick ourselves and put it back every run.
+    if st.session_state.get("co_view_keep") not in co_view_names:
+        st.session_state["co_view_keep"] = "todo"
+    st.session_state["co_view"] = st.session_state["co_view_keep"]
     co_view = st.radio(
-        "Step", list(co_view_names), horizontal=True, label_visibility="collapsed", key="co_view",
-        format_func=lambda v: f"{co_view_names[v]} ({co_view_counts[v]})",
+        "Show", list(co_view_names), horizontal=True, label_visibility="collapsed", key="co_view",
+        format_func=co_view_names.get,
+        on_change=lambda: st.session_state.__setitem__("co_view_keep", st.session_state["co_view"]),
     )
-    co_shown = [o for o in co_filtered if _co_view_of(o) == co_view]
+    co_shown = co_to_msg if co_view == "todo" else co_msgd
 
     if co_filtered:
-        co_tsv = ["Order ID\tCustomer\tPhone\tAmount USD\tPayment\tCreated\tAddress\tItems\tFollow-up\tCoupon\tNotes"]
+        co_tsv = ["Order ID\tCustomer\tPhone\tAmount USD\tPayment\tCreated\tAddress\tItems\tStatus\tMessaged At\tNotes"]
         for o in co_filtered:
-            co_followup = "Recovered" if o["outcome"] == "recovered" else "Lost" if o["outcome"] == "lost" else CO_STAGE_LABELS[o["stage"]]
+            co_status = "Recovered" if o["outcome"] == "recovered" else "Lost" if o["outcome"] == "lost" \
+                else "Messaged" if co_is_messaged(o) else "To message"
             co_tsv.append("\t".join(str(v).replace("\t", " ").replace("\n", " ") for v in [
                 o["order_id"], o["customer"], o["phone"], f"{o['total_usd']:.2f}", o["payment_status"],
                 (o["creation_date"] or "").split(" ")[0], o["address"], "; ".join(co_parse_items(o["note"])),
-                co_followup, co_settings["coupon_code"], o["notes"],
+                co_status, o["sent_at"], o["notes"],
             ]))
         st.download_button(
             "Download this list", "\n".join(co_tsv),
@@ -4990,26 +5034,16 @@ elif page == "🚫 Cancelled Orders":
             "No cancellations tracked yet — ask an admin to upload today's export."
         )
     elif not co_shown:
-        st.info({
-            "wa1": "No one is waiting for a first WhatsApp.", "call": "No one is waiting for a call.",
-            "coupon": "No one is waiting for a coupon message.", "recovered": "Nothing recovered yet.",
-            "lost": "Nothing lost.",
-        }[co_view])
+        st.info("Everyone has been messaged. 🎉" if co_view == "todo" else "No one has been messaged yet.")
     else:
-        # After a batch of messages/calls, move them all on with one click instead of one per order.
-        if co_view in ("wa1", "call") and len(co_shown) > 1:
-            co_next_stage = CO_STAGE_ORDER[CO_STAGE_ORDER.index(co_view) + 1]
+        if co_view == "todo" and len(co_shown) > 1:
             bk1, bk2 = st.columns([3, 2], vertical_alignment="center")
-            co_bulk_ok = bk1.checkbox(
-                f"I've {'sent the WhatsApp to' if co_view == 'wa1' else 'called'} all {len(co_shown)} below and none replied",
-                key=f"co_bulk_ok_{co_view}_{len(co_shown)}",
+            co_bulk_ok = bk1.checkbox(f"I've messaged all {len(co_shown)} below", key=f"co_bulk_ok_{len(co_shown)}")
+            bk2.button(
+                f"Mark all {len(co_shown)} as messaged", icon=":material/done_all:", key="co_bulk_btn",
+                disabled=not co_bulk_ok, use_container_width=True,
+                on_click=co_mark_messaged, args=([o["row"] for o in co_shown],),
             )
-            if bk2.button(
-                f"Move all {len(co_shown)} to {co_view_names[co_next_stage]}", icon=":material/fast_forward:",
-                key=f"co_bulk_btn_{co_view}", disabled=not co_bulk_ok, use_container_width=True,
-            ):
-                update_co_orders_stage([o["row"] for o in co_shown], co_next_stage)
-                st.rerun()
         for o in co_shown:
             with st.container(border=True, key=f"co_card_{o['row']}"):
                 cc1, cc2, cc3 = st.columns([1.6, 2.6, 1.4])
@@ -5031,61 +5065,52 @@ elif page == "🚫 Cancelled Orders":
                     co_items = co_parse_items(o["note"])
                     if co_items:
                         st.caption(" · ".join(co_items))
+                    if o["notes"]:
+                        st.caption(f"Note: {o['notes']}")
                 with cc3:
                     st.markdown(f"**${o['total_usd']:,.2f}**")
-                    if o["outcome"]:
-                        co_pill_cls = "rr-pill-green" if o["outcome"] == "recovered" else "rr-pill-red"
-                        co_label = "✓ Recovered" if o["outcome"] == "recovered" else "✕ Lost"
+                    if o["outcome"] == "recovered":
+                        co_pill_cls, co_label = "rr-pill-green", "✓ Recovered"
+                    elif o["outcome"] == "lost":
+                        co_pill_cls, co_label = "rr-pill-red", "✕ Lost"
+                    elif co_is_messaged(o):
+                        co_pill_cls = "rr-pill-blue"
+                        co_label = f"Messaged {co_ago(o['sent_at'])}".strip()
                     else:
-                        co_pill_cls = "rr-pill-amber"
-                        co_label = CO_STAGE_LABELS[o["stage"]]
+                        co_pill_cls, co_label = "rr-pill-amber", "To message"
                     st.markdown(f'<span class="rr-pill {co_pill_cls}">{co_label}</span>', unsafe_allow_html=True)
+                    if co_added_label(o["date_added"]):
+                        st.caption(f"Added {co_added_label(o['date_added'])}")
 
                 st.markdown("")
-                if o["outcome"]:
-                    if st.button("Reopen", key=f"co_reopen_{o['row']}"):
-                        update_co_order(o["row"], outcome="")
-                        st.rerun()
-                else:
-                    co_stage = o["stage"]
-                    ac1, ac2, ac3 = st.columns([2.0, 1.3, 1.3])
+                ac1, ac2 = st.columns([2.2, 1.6])
+                if co_view == "todo":
                     with ac1:
                         if o["phone"]:
-                            if co_stage == "wa1":
-                                co_text = co_fill_template(co_settings["wa_template_1"], o, co_settings)
-                                co_wa_label = "💬 Send WhatsApp"
-                            elif co_stage == "call":
-                                co_text = co_fill_template("Hi {firstname}, this is {employee} 👋", o, co_settings)
-                                co_wa_label = "📞 Call on WhatsApp"
-                            else:
-                                co_text = co_fill_template(co_settings["wa_template_coupon"], o, co_settings)
-                                co_wa_label = "💬 Send coupon"
-                            st.link_button(co_wa_label, co_wa_link(o["phone"], co_text), use_container_width=True)
+                            co_text = co_fill_template(co_settings["wa_template_1"], o, co_settings)
+                            co_link_kw = {}
+                            if CO_LINK_AUTOSENT:
+                                # Opening the chat counts as messaging her: it moves to the Messaged list.
+                                co_link_kw = {"on_click": co_mark_messaged, "args": ([o["row"]],)}
+                                if CO_LINK_HAS_KEY:
+                                    co_link_kw["key"] = f"co_wa_{o['row']}"
+                            st.link_button("💬 Send WhatsApp", co_wa_link(o["phone"], co_text),
+                                           use_container_width=True, **co_link_kw)
                         else:
-                            st.caption("No phone")
+                            st.caption("No phone number")
+                    # Only needed when the link can't record the message itself (older Streamlit), or no phone.
+                    if not CO_LINK_AUTOSENT or not o["phone"]:
+                        with ac2:
+                            st.button("Mark messaged", key=f"co_sent_{o['row']}", use_container_width=True,
+                                      type="primary" if o["phone"] else "secondary",
+                                      on_click=co_mark_messaged, args=([o["row"]],))
+                else:
+                    with ac1:
+                        if o["phone"]:
+                            st.link_button("Open chat", co_wa_link(o["phone"], ""), use_container_width=True)
                     with ac2:
-                        if st.button("Recovered", key=f"co_yes_{o['row']}", use_container_width=True):
-                            update_co_order(o["row"], outcome="recovered")
-                            st.rerun()
-                    with ac3:
-                        if st.button(
-                            "No reply" if co_stage != CO_STAGE_ORDER[-1] else "Lost", key=f"co_no_{o['row']}",
-                            use_container_width=True,
-                            help="Didn't answer — move to the next step" if co_stage != CO_STAGE_ORDER[-1]
-                            else "Didn't answer the coupon either — mark as lost",
-                        ):
-                            co_idx = CO_STAGE_ORDER.index(co_stage)
-                            if co_idx < len(CO_STAGE_ORDER) - 1:
-                                update_co_order(o["row"], stage=CO_STAGE_ORDER[co_idx + 1])
-                            else:
-                                update_co_order(o["row"], outcome="lost")
-                            st.rerun()
-                co_notes = st.text_input(
-                    "Notes", value=o["notes"], key=f"co_notes_{o['row']}",
-                    label_visibility="collapsed", placeholder="Call notes…",
-                )
-                if co_notes != o["notes"]:
-                    update_co_order(o["row"], notes=co_notes)
+                        st.button("↩ Put back in To message", key=f"co_back_{o['row']}", type="tertiary",
+                                  use_container_width=True, on_click=co_put_back, args=(o["row"],))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE: REFUNDS

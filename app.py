@@ -1315,6 +1315,15 @@ def co_ago(ts):
         return ""
     return "today" if days <= 0 else "yesterday" if days == 1 else f"{days} days ago"
 
+def co_added_label(d):
+    """'today', 'yesterday' or 'Nov 27' for a 'YYYY-MM-DD' date (empty if unknown)."""
+    try:
+        day = datetime.strptime((d or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    days = (datetime.now().date() - day).days
+    return "today" if days == 0 else "yesterday" if days == 1 else day.strftime("%b %d").replace(" 0", " ")
+
 # Newer Streamlit lets st.link_button run a callback when it's clicked: then "Send WhatsApp" opens the
 # chat AND marks the order as messaged in one click. Older versions can't, so the card keeps a
 # "Mark messaged" button (the app checks which one it's running on).
@@ -5033,6 +5042,8 @@ elif page == "🚫 Cancelled Orders":
                     else:
                         co_pill_cls, co_label = "rr-pill-amber", "To message"
                     st.markdown(f'<span class="rr-pill {co_pill_cls}">{co_label}</span>', unsafe_allow_html=True)
+                    if co_added_label(o["date_added"]):
+                        st.caption(f"Added {co_added_label(o['date_added'])}")
 
                 st.markdown("")
                 ac1, ac2 = st.columns([2.2, 1.6])

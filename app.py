@@ -941,11 +941,6 @@ def co_next_assignee(settings):
     rr[best] -= total
     return emps[best]
 
-def co_order_number(order_id, reference_id):
-    ref = str(reference_id or "").strip()
-    m = re.search(r"(\d+)\s*$", ref)
-    return "1" + (m.group(1) if m else (ref or order_id))
-
 CO_AVATAR_COLORS = ["#D9531E", "#2A5C8A", "#227A55", "#8A5CA8"]
 
 def co_avatar_color(name, employees):
@@ -1211,18 +1206,58 @@ def _shopify_request(method, url, **kwargs):
             return resp
         time.sleep(float(resp.headers.get("Retry-After", 2)))
 
-def shopify_lookup_for_mark_paid(order_name):
-    """Look up one Shopify order by name; returns None if it doesn't exist."""
-    resp = _shopify_request(
-        "GET", f"{_SHOPIFY_BASE}/orders.json",
-        params={"name": f"#{order_name.lstrip('#')}", "status": "any", "limit": 5,
-                "fields": "id,name,financial_status,total_price,cancelled_at,admin_graphql_api_id"},
+# Order numbers. A Roadrunner reference is "MHM" + the Shopify order NUMBER (MHM10010 → 10010). The Shopify
+# order NAME is that number with a prefix typed by hand — "#1", "#2", sometimes without the "#" (#110000,
+# #210002, 110004, #210008 …) — so a name can't be worked out from the reference, but the number can be matched.
+SHOPIFY_NAME_PREFIXES = ("1", "2", "3")
+
+def rr_counter(reference):
+    """The Shopify order number in a Roadrunner reference ('MHM10010' → 10010), or None if it isn't one."""
+    m = re.fullmatch(r"[A-Za-z]+(\d{4,5})", str(reference or "").strip())
+    return int(m.group(1)) if m else None
+
+def shopify_orders_by_counter(counters):
+    """{number: order} for the Shopify orders with these order numbers, whatever prefix their names carry.
+    Each order is shaped like Shopify's REST order (id, name, total_price, financial_status, cancelled_at)."""
+    out = {}
+    counters = sorted({int(c) for c in counters})
+    query = (
+        "query($q: String!) { orders(first: 100, query: $q) { nodes { id name number displayFinancialStatus "
+        "cancelledAt totalPriceSet { shopMoney { amount } } } } }"
     )
-    resp.raise_for_status()
-    for o in resp.json().get("orders", []):
-        if o["name"] == f"#{order_name.lstrip('#')}":
-            return o
-    return None
+    for i in range(0, len(counters), 15):
+        chunk = counters[i:i + 15]
+        q = " OR ".join(f"name:{p}{n}" for n in chunk for p in SHOPIFY_NAME_PREFIXES)
+        resp = _shopify_request("POST", f"{_SHOPIFY_BASE}/graphql.json", json={"query": query, "variables": {"q": q}})
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise Exception("; ".join(e.get("message", "") for e in body["errors"]))
+        for o in body["data"]["orders"]["nodes"]:
+            if o["number"] in chunk:   # the search ignores the prefix/#, so confirm by the number itself
+                out[o["number"]] = {
+                    "admin_graphql_api_id": o["id"], "name": o["name"], "number": o["number"],
+                    "total_price": o["totalPriceSet"]["shopMoney"]["amount"],
+                    "financial_status": (o.get("displayFinancialStatus") or "").lower(),
+                    "cancelled_at": o.get("cancelledAt"),
+                }
+    return out
+
+@st.cache_data(ttl=900)
+def co_shopify_names(counters):
+    """{number: Shopify name} for the cancelled orders on screen (cached a few minutes)."""
+    return {n: o["name"] for n, o in shopify_orders_by_counter(counters).items()}
+
+def co_order_label(order, names):
+    """How an order is shown on a card: its Shopify name if we can find it (#210010, 110004 → #110004), else
+    the Roadrunner reference."""
+    ref = (order["reference_id"] or "").strip()
+    counter = rr_counter(ref)
+    if counter is None:
+        return ref or order["order_id"]
+    if counter in names:
+        return "#" + names[counter].lstrip("#")
+    return f"#1{counter}" if counter < 10000 else ref.upper()   # before the number reached 10,000 the prefix was always 1
 
 def shopify_mark_order_paid(order_gid):
     mutation = """
@@ -1658,6 +1693,23 @@ def fetch_shopify_order_by_name(order_name):
     )
     resp.raise_for_status()
     results = resp.json().get("orders", [])
+    if not results:
+        # Typed the number without the prefix you add on Shopify (10010, MHM10010, or 110004 when the name has
+        # no "#")? Find it by order number instead.
+        counter = rr_counter(name)
+        if counter is None and re.fullmatch(r"\d{4,5}", name):
+            counter = int(name)
+        elif counter is None and re.fullmatch(r"[123]\d{5}", name):
+            counter = int(name[1:])
+        found = shopify_orders_by_counter([counter]).get(counter) if counter else None
+        if found:
+            by_id = requests.get(
+                f"{_SHOPIFY_BASE}/orders/{found['admin_graphql_api_id'].rsplit('/', 1)[1]}.json",
+                headers=_SHOPIFY_HEADERS,
+            )
+            by_id.raise_for_status()
+            results = [by_id.json()["order"]]
+            name = found["name"].lstrip("#")
     if not results:
         raise Exception(f"Order #{name} not found in Shopify.")
     o = results[0]
@@ -5077,6 +5129,12 @@ elif page == "🚫 Cancelled Orders":
                 disabled=not co_bulk_ok, use_container_width=True,
                 on_click=co_mark_messaged, args=([o["row"] for o in co_shown],),
             )
+        # Names of the newer orders (number ≥ 10,000: the prefix has changed by hand) come from Shopify.
+        co_need = tuple(sorted({c for o in co_shown if (c := rr_counter(o["reference_id"])) and c >= 10000}))
+        try:
+            co_names = co_shopify_names(co_need) if co_need else {}
+        except Exception:
+            co_names = {}
         for o in co_shown:
             with st.container(border=True, key=f"co_card_{o['row']}"):
                 cc1, cc2, cc3 = st.columns([1.6, 2.6, 1.4])
@@ -5086,7 +5144,7 @@ elif page == "🚫 Cancelled Orders":
                     st.markdown(
                         f'<div style="display:flex;align-items:center;gap:9px;margin-bottom:2px">'
                         f'<div class="rr-avatar" style="background:{co_avatar_bg}">{co_initial}</div>'
-                        f'<div><div style="font-weight:700">#{co_order_number(o["order_id"], o["reference_id"])}</div>'
+                        f'<div><div style="font-weight:700">{html.escape(co_order_label(o, co_names))}</div>'
                         f'<div style="font-size:0.72rem;color:#8b8f9b">{o["assigned_to"] or "—"}</div></div></div>',
                         unsafe_allow_html=True,
                     )
@@ -5205,7 +5263,7 @@ elif page == "💸 Refunds":
         if status_filter != "All":
             filtered = [r for r in filtered if r["status"] == status_filter]
         if search.strip():
-            q = search.strip().lower()
+            q = search.strip().lower().lstrip("#")   # "#19050" and "19050" find the same refund
             filtered = [r for r in filtered if q in r["order"].lower() or q in r["customer"].lower()]
         filtered = sorted(filtered, key=lambda r: r["date_logged"], reverse=True)
 
@@ -5393,43 +5451,48 @@ elif page == "✅ Mark Paid":
     if st.button("Check these orders on Shopify", type="primary", icon=":material/search:"):
         rows, seen = [], set()
         bar = st.progress(0.0, text="Checking Shopify…")
+        counters = sorted({c for c in (rr_counter(r["reference_id"]) for r in eligible) if c})
+        found, found_err = {}, None
+        if counters:
+            try:
+                found = _resilient_shopify_call(shopify_orders_by_counter)(counters)
+            except Exception as e:
+                found_err = str(e)
         for i, r in enumerate(eligible):
-            m = re.search(r"(\d+)\s*$", r["reference_id"])
+            counter = rr_counter(r["reference_id"])
             row = {"reference": r["reference_id"], "customer": r["customer"], "rr_total": r["total_usd"],
                    "name": "", "gid": "", "shop_total": None, "shop_status": "", "verdict": "", "ready": False}
-            try:
-                if not m:
-                    row["verdict"] = "No order number in Reference ID"
+            if counter is None:
+                row["verdict"] = f"Reference isn't an order number like MHM9050 ({r['reference_id'] or 'blank'})"
+            elif counter in seen:
+                row["name"] = r["reference_id"]
+                row["verdict"] = "Duplicate row in the file (already handled above)"
+            elif found_err:
+                row["verdict"] = f"Lookup failed: {found_err}"
+            else:
+                seen.add(counter)
+                o = found.get(counter)
+                if o is None:
+                    row["name"] = r["reference_id"]
+                    row["verdict"] = "Not found on Shopify"
                 else:
-                    row["name"] = "#1" + m.group(1)
-                    if row["name"] in seen:
-                        row["verdict"] = "Duplicate row in the file (already handled above)"
-                        rows.append(row)
-                        continue
-                    seen.add(row["name"])
-                    o = _resilient_shopify_call(shopify_lookup_for_mark_paid)(row["name"])
-                    if o is None:
-                        row["verdict"] = "Not found on Shopify"
+                    row["name"] = "#" + o["name"].lstrip("#")
+                    row["gid"] = o["admin_graphql_api_id"]
+                    row["shop_total"] = _parse_amount(o["total_price"])
+                    row["shop_status"] = (o.get("financial_status") or "").replace("_", " ").title()
+                    if o.get("cancelled_at"):
+                        row["verdict"] = "Cancelled on Shopify"
+                    elif o["financial_status"] == "paid":
+                        row["verdict"] = "Already paid"
+                    elif o["financial_status"] != "pending":
+                        row["verdict"] = f"Review manually ({row['shop_status']})"
+                    elif row["rr_total"] is None or row["shop_total"] is None or abs(row["rr_total"] - row["shop_total"]) > 0.01:
+                        row["verdict"] = "Amount differs — review manually"
                     else:
-                        row["gid"] = o["admin_graphql_api_id"]
-                        row["shop_total"] = _parse_amount(o["total_price"])
-                        row["shop_status"] = (o.get("financial_status") or "").replace("_", " ").title()
-                        if o.get("cancelled_at"):
-                            row["verdict"] = "Cancelled on Shopify"
-                        elif o["financial_status"] == "paid":
-                            row["verdict"] = "Already paid"
-                        elif o["financial_status"] != "pending":
-                            row["verdict"] = f"Review manually ({row['shop_status']})"
-                        elif row["rr_total"] is None or row["shop_total"] is None or abs(row["rr_total"] - row["shop_total"]) > 0.01:
-                            row["verdict"] = "Amount differs — review manually"
-                        else:
-                            row["verdict"] = "Ready"
-                            row["ready"] = True
-            except Exception as e:
-                row["verdict"] = f"Lookup failed: {e}"
+                        row["verdict"] = "Ready"
+                        row["ready"] = True
             rows.append(row)
             bar.progress((i + 1) / len(eligible), text=f"Checking Shopify… {i + 1}/{len(eligible)}")
-            time.sleep(0.3)
         bar.empty()
         st.session_state.mp_check = rows
         st.session_state.pop("mp_results", None)

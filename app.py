@@ -1216,14 +1216,20 @@ def rr_counter(reference):
     m = re.fullmatch(r"[A-Za-z]+(\d{4,5})", str(reference or "").strip())
     return int(m.group(1)) if m else None
 
-def shopify_orders_by_counter(counters):
+def shopify_orders_by_counter(counters, with_payments=False):
     """{number: order} for the Shopify orders with these order numbers, whatever prefix their names carry.
-    Each order is shaped like Shopify's REST order (id, name, total_price, financial_status, cancelled_at)."""
+    Each order is shaped like Shopify's REST order (id, name, total_price, financial_status, cancelled_at).
+    With with_payments, also 'owed' (balance still to pay) and 'store_auths' / 'other_auths': payments that were
+    authorized but not captured yet — store credit shows up that way until it's captured."""
     out = {}
     counters = sorted({int(c) for c in counters})
+    extra = (
+        "totalOutstandingSet { shopMoney { amount } } "
+        "transactions(first: 8) { id kind status gateway manuallyCapturable amountSet { shopMoney { amount currencyCode } } } "
+    ) if with_payments else ""
     query = (
-        "query($q: String!) { orders(first: 100, query: $q) { nodes { id name number displayFinancialStatus "
-        "cancelledAt totalPriceSet { shopMoney { amount } } } } }"
+        "query($q: String!) { orders(first: 45, query: $q) { nodes { id name number displayFinancialStatus "
+        "cancelledAt totalPriceSet { shopMoney { amount } } " + extra + "} } }"
     )
     for i in range(0, len(counters), 15):
         chunk = counters[i:i + 15]
@@ -1235,12 +1241,23 @@ def shopify_orders_by_counter(counters):
             raise Exception("; ".join(e.get("message", "") for e in body["errors"]))
         for o in body["data"]["orders"]["nodes"]:
             if o["number"] in chunk:   # the search ignores the prefix/#, so confirm by the number itself
-                out[o["number"]] = {
+                order = {
                     "admin_graphql_api_id": o["id"], "name": o["name"], "number": o["number"],
                     "total_price": o["totalPriceSet"]["shopMoney"]["amount"],
                     "financial_status": (o.get("displayFinancialStatus") or "").lower(),
                     "cancelled_at": o.get("cancelledAt"),
                 }
+                if with_payments:
+                    order["owed"] = _parse_amount(o["totalOutstandingSet"]["shopMoney"]["amount"])
+                    auths = [t for t in o.get("transactions") or []
+                             if t["kind"] == "AUTHORIZATION" and t["status"] == "SUCCESS" and t["manuallyCapturable"]]
+                    order["store_auths"] = [
+                        {"id": t["id"], "amount": t["amountSet"]["shopMoney"]["amount"],
+                         "currency": t["amountSet"]["shopMoney"]["currencyCode"]}
+                        for t in auths if t["gateway"] == "shopify_store_credit"
+                    ]
+                    order["other_auths"] = [t for t in auths if t["gateway"] != "shopify_store_credit"]
+                out[o["number"]] = order
     return out
 
 @st.cache_data(ttl=900)
@@ -1280,6 +1297,31 @@ def shopify_mark_order_paid(order_gid):
             msg += " — the Shopify app token needs the write_orders scope."
         raise Exception(msg)
     errs = (body["data"]["orderMarkAsPaid"] or {}).get("userErrors") or []
+    if errs:
+        raise Exception("; ".join(e["message"] for e in errs))
+
+def shopify_capture_authorization(order_gid, auth):
+    """Captures one authorized payment (store credit) on an order."""
+    mutation = """
+    mutation($input: OrderCaptureInput!) {
+      orderCapture(input: $input) {
+        transaction { id status }
+        userErrors { message }
+      }
+    }"""
+    resp = _shopify_request(
+        "POST", f"{_SHOPIFY_BASE}/graphql.json",
+        json={"query": mutation, "variables": {"input": {
+            "id": order_gid, "parentTransactionId": auth["id"], "amount": auth["amount"],
+            "currency": auth["currency"], "finalCapture": True,
+        }}},
+    )
+    if not resp.ok:
+        raise Exception(f"{resp.status_code} {resp.text[:200]}")
+    body = resp.json()
+    if body.get("errors"):
+        raise Exception("; ".join(e.get("message", "") for e in body["errors"]))
+    errs = (body["data"]["orderCapture"] or {}).get("userErrors") or []
     if errs:
         raise Exception("; ".join(e["message"] for e in errs))
 
@@ -5455,13 +5497,14 @@ elif page == "✅ Mark Paid":
         found, found_err = {}, None
         if counters:
             try:
-                found = _resilient_shopify_call(shopify_orders_by_counter)(counters)
+                found = _resilient_shopify_call(shopify_orders_by_counter)(counters, with_payments=True)
             except Exception as e:
                 found_err = str(e)
         for i, r in enumerate(eligible):
             counter = rr_counter(r["reference_id"])
             row = {"reference": r["reference_id"], "customer": r["customer"], "rr_total": r["total_usd"],
-                   "name": "", "gid": "", "shop_total": None, "shop_status": "", "verdict": "", "ready": False}
+                   "name": "", "gid": "", "shop_total": None, "shop_owed": None, "shop_status": "", "verdict": "",
+                   "ready": False, "action": "", "captures": [], "mark_after": True}
             if counter is None:
                 row["verdict"] = f"Reference isn't an order number like MHM9050 ({r['reference_id'] or 'blank'})"
             elif counter in seen:
@@ -5479,18 +5522,36 @@ elif page == "✅ Mark Paid":
                     row["name"] = "#" + o["name"].lstrip("#")
                     row["gid"] = o["admin_graphql_api_id"]
                     row["shop_total"] = _parse_amount(o["total_price"])
+                    row["shop_owed"] = o["owed"]
                     row["shop_status"] = (o.get("financial_status") or "").replace("_", " ").title()
+                    status, owed = o["financial_status"], o["owed"]
+                    # What the driver should have collected is the balance still owed — less than the total
+                    # when part was paid already (store credit, a deposit).
+                    matches = row["rr_total"] is not None and owed is not None and abs(row["rr_total"] - owed) <= 0.01
                     if o.get("cancelled_at"):
                         row["verdict"] = "Cancelled on Shopify"
-                    elif o["financial_status"] == "paid":
+                    elif status == "paid":
                         row["verdict"] = "Already paid"
-                    elif o["financial_status"] != "pending":
-                        row["verdict"] = f"Review manually ({row['shop_status']})"
-                    elif row["rr_total"] is None or row["shop_total"] is None or abs(row["rr_total"] - row["shop_total"]) > 0.01:
-                        row["verdict"] = "Amount differs — review manually"
+                    elif status in ("pending", "partially_paid"):
+                        if matches:
+                            row["verdict"], row["action"], row["ready"] = "Ready", "Mark paid", True
+                        else:
+                            row["verdict"] = "Amount differs from the balance owed — review manually"
+                    elif status == "authorized":
+                        # Store credit sits as an authorization until it's captured; the cash part is a separate
+                        # pending payment. Only that exact picture is handled — a card or other gateway
+                        # authorization is real money, so it stays manual.
+                        if o["other_auths"] or not o["store_auths"]:
+                            row["verdict"] = "Review manually (Authorized — not store credit)"
+                        elif not matches:
+                            row["verdict"] = "Amount differs from the balance owed — review manually"
+                        else:
+                            credit = sum(_parse_amount(a["amount"]) or 0 for a in o["store_auths"])
+                            row["captures"], row["mark_after"] = o["store_auths"], owed > 0.005
+                            row["verdict"], row["ready"] = "Ready", True
+                            row["action"] = f"Capture store credit ${credit:,.2f}" + (", then mark paid" if row["mark_after"] else "")
                     else:
-                        row["verdict"] = "Ready"
-                        row["ready"] = True
+                        row["verdict"] = f"Review manually ({row['shop_status']})"
             rows.append(row)
             bar.progress((i + 1) / len(eligible), text=f"Checking Shopify… {i + 1}/{len(eligible)}")
         bar.empty()
@@ -5520,6 +5581,7 @@ elif page == "✅ Mark Paid":
         _cfg = {
             "Roadrunner total": st.column_config.NumberColumn(format="$%.2f"),
             "Shopify total": st.column_config.NumberColumn(format="$%.2f"),
+            "Balance owed": st.column_config.NumberColumn(format="$%.2f"),
         }
         st.markdown(f"**{len(ready)}** ready to mark paid · **{len(skipped)}** skipped")
         if ready:
@@ -5527,6 +5589,7 @@ elif page == "✅ Mark Paid":
                 pd.DataFrame([{
                     "Order": r["name"], "Customer": r["customer"],
                     "Roadrunner total": r["rr_total"], "Shopify total": r["shop_total"],
+                    "Balance owed": r["shop_owed"], "What happens": r["action"],
                 } for r in ready]),
                 hide_index=True, use_container_width=True, column_config=_cfg,
             )
@@ -5536,6 +5599,7 @@ elif page == "✅ Mark Paid":
                 pd.DataFrame([{
                     "Order": r["name"] or r["reference"] or "—", "Customer": r["customer"],
                     "Roadrunner total": r["rr_total"], "Shopify total": r["shop_total"],
+                    "Balance owed": r["shop_owed"],
                     "Shopify payment": r["shop_status"] or "—", "Reason": r["verdict"],
                 } for r in skipped]),
                 hide_index=True, use_container_width=True, column_config=_cfg,
@@ -5557,7 +5621,11 @@ elif page == "✅ Mark Paid":
                     f"Continuing with the remaining {len(todo)}.",
                     icon=":material/info:",
                 )
-            confirm = st.checkbox(f"I confirm I want to mark {len(todo)} order(s) as paid on Shopify")
+            n_capture = sum(1 for r in todo if r.get("captures"))
+            confirm = st.checkbox(
+                f"I confirm I want to mark {len(todo)} order(s) as paid on Shopify"
+                + (f", capturing store credit on {n_capture} of them" if n_capture else "")
+            )
             if st.button("Mark as Paid on Shopify", type="primary", disabled=not confirm, icon=":material/check_circle:"):
                 skipped_n = len(check) - len(ready)
                 log_row = None
@@ -5583,7 +5651,20 @@ elif page == "✅ Mark Paid":
                 try:
                     for i, r in enumerate(todo):
                         try:
-                            shopify_mark_order_paid(r["gid"])
+                            captured = False
+                            for auth in r.get("captures") or []:
+                                shopify_capture_authorization(r["gid"], auth)
+                                captured = True
+                            if r.get("mark_after", True):
+                                try:
+                                    shopify_mark_order_paid(r["gid"])
+                                except Exception as e:
+                                    if captured:
+                                        raise Exception(
+                                            f"Store credit was captured, but marking the rest as paid failed ({e}). "
+                                            "Run the check again or finish it in Shopify."
+                                        )
+                                    raise
                             out.append({"name": r["name"], "customer": r["customer"], "ok": True, "error": ""})
                         except Exception as e:
                             out.append({"name": r["name"], "customer": r["customer"], "ok": False, "error": str(e)})

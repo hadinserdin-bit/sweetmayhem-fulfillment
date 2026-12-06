@@ -1311,9 +1311,10 @@ def shopify_capture_authorization(order_gid, auth):
     }"""
     resp = _shopify_request(
         "POST", f"{_SHOPIFY_BASE}/graphql.json",
+        # No "finalCapture": store credit's gateway rejects it ("not supported for this payment gateway").
         json={"query": mutation, "variables": {"input": {
             "id": order_gid, "parentTransactionId": auth["id"], "amount": auth["amount"],
-            "currency": auth["currency"], "finalCapture": True,
+            "currency": auth["currency"],
         }}},
     )
     if not resp.ok:

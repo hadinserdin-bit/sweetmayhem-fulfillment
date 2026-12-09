@@ -1718,13 +1718,21 @@ def _parse_order(o):
     }
 
 def fetch_shopify_orders():
-    resp = requests.get(
-        f"{_SHOPIFY_BASE}/orders.json",
-        headers=_SHOPIFY_HEADERS,
-        params={"fulfillment_status": "unfulfilled", "status": "open", "limit": 250},
-    )
-    resp.raise_for_status()
-    orders = [_parse_order(o) for o in resp.json()["orders"]]
+    """Every open unfulfilled order, oldest first. Shopify returns at most 250 per page and the NEWEST first, so
+    without following the pages the oldest orders were silently left out once the backlog passed 250 — and the
+    newer ones got the stock."""
+    orders, url, params = [], f"{_SHOPIFY_BASE}/orders.json", {"fulfillment_status": "unfulfilled", "status": "open", "limit": 250}
+    for _ in range(40):   # 40 pages × 250 is far beyond any real backlog; just a stop against a loop
+        resp = requests.get(url, headers=_SHOPIFY_HEADERS, params=params)
+        resp.raise_for_status()
+        orders += [_parse_order(o) for o in resp.json()["orders"]]
+        next_url = None
+        for part in resp.headers.get("Link", "").split(","):
+            if 'rel="next"' in part and "<" in part:
+                next_url = part[part.find("<") + 1:part.find(">")]
+        if not next_url:
+            break
+        url, params = next_url, None
     return sorted([o for o in orders if o], key=lambda x: x["created_at"])
 
 def fetch_shopify_order_by_name(order_name):

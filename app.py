@@ -9,7 +9,7 @@ import gspread
 import requests
 from google.oauth2.service_account import Credentials
 from difflib import SequenceMatcher
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from copy import deepcopy
 from urllib.parse import quote as url_quote
 import html
@@ -2258,6 +2258,280 @@ def recalc_inv(orig, fulfillable):
                     new[k]["qty"] -= item["quantity"]
     return new
 
+# ─── Rebalance: undo fulfillments so older orders get the stock first ─────────
+# The Fulfill page gives stock out oldest-first, but only to the orders it could see. When it saw just the
+# newest orders (more than 250 waiting), newer orders took stock that older ones needed. This re-runs the
+# allocation oldest-first over a day's fulfilled orders plus everything still waiting, and cancels the Shopify
+# fulfillment of the orders that wouldn't have got stock — putting their stock back in the sheet.
+
+REBALANCE_LOG_TAB = "Rebalance Log"
+try:
+    from zoneinfo import ZoneInfo
+    BEIRUT = ZoneInfo("Asia/Beirut")
+except Exception:   # no tz database on this machine: fixed UTC+2
+    BEIRUT = timezone(timedelta(hours=2))
+
+_RB_QUERY = (
+    "query($q: String!, $after: String) { orders(first: 30, after: $after, query: $q, sortKey: UPDATED_AT, reverse: true) { "
+    "pageInfo { hasNextPage endCursor } nodes { id name number createdAt "
+    "fulfillments { id status createdAt } lineItems(first: 20) { nodes { name currentQuantity } } } } }"
+)
+
+def shopify_fulfilled_since(since):
+    """Fully fulfilled orders updated since `since` (an aware datetime), as parsed order dicts."""
+    out, after = [], None
+    q = f"fulfillment_status:fulfilled updated_at:>={since.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    for _ in range(80):
+        resp = _shopify_request("POST", f"{_SHOPIFY_BASE}/graphql.json",
+                                json={"query": _RB_QUERY, "variables": {"q": q, "after": after}})
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise Exception("; ".join(e.get("message", "") for e in body["errors"]))
+        page = body["data"]["orders"]
+        for o in page["nodes"]:
+            fs = [{"id": f["id"], "at": datetime.fromisoformat(f["createdAt"].replace("Z", "+00:00"))}
+                  for f in o.get("fulfillments") or [] if f["status"] == "SUCCESS"]
+            if not fs:
+                continue
+            out.append({
+                "id": o["id"].rsplit("/", 1)[1], "name": o["name"], "number": o["number"], "created_at": o["createdAt"],
+                "line_items": [{"name": li["name"], "quantity": li["currentQuantity"]}
+                               for li in o["lineItems"]["nodes"] if li["currentQuantity"] > 0],
+                "fulfillments": fs,
+            })
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    return out
+
+def rb_runs(orders, gap_seconds=120):
+    """Groups fulfillment times into runs; a pause of 2+ minutes starts a new run."""
+    events = sorted((f["at"], o["id"]) for o in orders for f in o["fulfillments"])
+    runs = []
+    for at, oid in events:
+        if runs and (at - runs[-1]["end"]).total_seconds() <= gap_seconds:
+            runs[-1]["end"] = at
+            runs[-1]["ids"].add(oid)
+        else:
+            runs.append({"start": at, "end": at, "ids": {oid}})
+    return runs
+
+def rb_items(order, inv):
+    """{inventory key: quantity} for an order's items, skipping the courier-pickup marker."""
+    out = {}
+    for li in order["line_items"]:
+        if li["name"].strip() == PICKUP_ITEM_NAME:
+            continue
+        p, c, sz = parse_lineitem_name(li["name"])
+        if not p or not c or not sz:
+            continue
+        k = find_key(inv, p, c, sz)
+        if k is not None:
+            out[k] = out.get(k, 0) + li["quantity"]
+    return out
+
+def rb_analyze(fulfilled, waiting, inv, windows):
+    """Oldest-first allocation over the chosen runs' fulfilled orders + the waiting ones.
+    Returns keep / undo (fulfilled orders that lose their stock) / move_up (waiting orders that now get it) /
+    short (still no stock), the orders left out (and why), and the inventory before/after per item."""
+    def in_windows(at):
+        return any(a <= at <= b for a, b in windows)
+    eligible, excluded = [], []
+    for o in fulfilled:
+        if not all(in_windows(f["at"]) for f in o["fulfillments"]):
+            excluded.append((o, "Also fulfilled at another time, outside the chosen runs"))
+            continue
+        bad = []
+        for li in o["line_items"]:
+            if li["name"].strip() == PICKUP_ITEM_NAME:
+                continue
+            p, c, sz = parse_lineitem_name(li["name"])
+            if not p or not c or not sz or find_key(inv, p, c, sz) is None:
+                bad.append(li["name"])
+        if bad:
+            excluded.append((o, "Item not in the inventory sheet: " + "; ".join(bad[:2])))
+            continue
+        eligible.append(o)
+    start_inv = deepcopy(inv)
+    for o in eligible:                              # stock before those orders took theirs
+        for k, q in rb_items(o, inv).items():
+            start_inv[k]["qty"] += q
+    ids = {str(o["id"]) for o in eligible}
+    waiting = [w for w in waiting if str(w["id"]) not in ids]
+    combined = sorted([dict(o) for o in eligible + waiting], key=lambda o: o["created_at"])
+    fulfillable, skipped, final = determine_fulfillable(combined, start_inv)
+    keep = [o for o in fulfillable if str(o["id"]) in ids]
+    move_up = [o for o in fulfillable if str(o["id"]) not in ids]
+    undo = [o for o in skipped if str(o["id"]) in ids]
+    short = [o for o in skipped if str(o["id"]) not in ids]
+    restored = {}
+    for o in undo:
+        for k, q in rb_items(o, inv).items():
+            restored[k] = restored.get(k, 0) + q
+    stock = []
+    for k, v in inv.items():
+        r, after = restored.get(k, 0), final[k]["qty"]
+        if r or after != v["qty"]:
+            stock.append({"Product": v["product"], "Color": v["color"], "Size": v["size"], "Now in sheet": v["qty"],
+                          "Put back": r, "After undo": v["qty"] + r, "After old orders are fulfilled": after})
+    undo.sort(key=lambda o: o["created_at"], reverse=True)   # newest first
+    return {"keep": keep, "undo": undo, "move_up": move_up, "short": short, "excluded": excluded, "stock": stock}
+
+def shopify_cancel_fulfillment(fulfillment_gid):
+    mutation = """
+    mutation($id: ID!) {
+      fulfillmentCancel(id: $id) {
+        fulfillment { id status }
+        userErrors { message }
+      }
+    }"""
+    resp = _shopify_request("POST", f"{_SHOPIFY_BASE}/graphql.json",
+                            json={"query": mutation, "variables": {"id": fulfillment_gid}})
+    if not resp.ok:
+        raise Exception(f"{resp.status_code} {resp.text[:200]}")
+    body = resp.json()
+    if body.get("errors"):
+        raise Exception("; ".join(e.get("message", "") for e in body["errors"]))
+    errs = (body["data"]["fulfillmentCancel"] or {}).get("userErrors") or []
+    if errs:
+        raise Exception("; ".join(e["message"] for e in errs))
+
+def rb_undo(orders, user, progress=None):
+    """Cancels the Shopify fulfillments of these orders, then adds their stock back to the sheet (only for the
+    orders that were fully undone). Returns (results, sheet_error, put_back)."""
+    results, done = [], []
+    for i, o in enumerate(orders):
+        try:
+            for f in o["fulfillments"]:
+                shopify_cancel_fulfillment(f["id"])
+            results.append({"name": o["name"], "ok": True, "result": "Fulfillment cancelled"})
+            done.append(o)
+        except Exception as e:
+            results.append({"name": o["name"], "ok": False, "result": str(e)})
+        if progress:
+            progress((i + 1) / len(orders), f"Undoing… {i + 1}/{len(orders)}")
+        time.sleep(0.3)
+    put_back, sheet_error = {}, None
+    if done:
+        try:
+            load_inventory.clear()
+            inv = load_inventory()
+            for o in done:
+                for k, q in rb_items(o, inv).items():
+                    put_back[k] = put_back.get(k, 0) + q
+            batch_update_qty(get_ws(), [(inv[k]["row"], inv[k]["qty"] + q) for k, q in put_back.items()])
+        except Exception as e:
+            sheet_error = str(e)
+        try:   # a record of what was undone, for tracing — never blocks the undo
+            sh = _spreadsheet()
+            try:
+                ws = sh.worksheet(REBALANCE_LOG_TAB)
+            except gspread.WorksheetNotFound:
+                ws = sh.add_worksheet(title=REBALANCE_LOG_TAB, rows=1000, cols=4)
+                ws.append_row(["When", "User", "Order", "Roadrunner reference"])
+            now = datetime.now(BEIRUT).strftime("%Y-%m-%d %H:%M")
+            ws.append_rows([[now, user, o["name"], f"MHM{o['number']}"] for o in done])
+        except Exception:
+            pass
+    return results, sheet_error, put_back
+
+def rebalance_panel():
+    """Admin-only box on the Fulfillment page."""
+    with st.expander("Fix order priority — undo fulfillments so older orders go first", icon=":material/swap_vert:"):
+        st.caption(
+            "Re-does the stock allocation oldest-first over a day's fulfilled orders plus everything still waiting. "
+            "Orders that wouldn't have got stock are un-fulfilled in Shopify and their stock goes back in the sheet. "
+            "Steps 1 and 2 only read; nothing changes until you confirm in step 3."
+        )
+        last = st.session_state.pop("rb_last", None)
+        if last:
+            ok = [r for r in last["results"] if r["ok"]]
+            (st.success if ok else st.error)(f"Undid {len(ok)} of {len(last['results'])} order(s).")
+            if last["sheet_error"]:
+                st.error(
+                    "Shopify was updated but the inventory sheet was NOT: " + last["sheet_error"] +
+                    ". Add these quantities back by hand: " + ", ".join(f"{k[0]} {k[1]} {k[2]} +{q}" for k, q in last["put_back"].items())
+                )
+            elif ok:
+                st.success("Stock was put back in the inventory sheet.")
+            st.dataframe(pd.DataFrame([{"Order": r["name"], "Result": r["result"]} for r in last["results"]]),
+                         hide_index=True, use_container_width=True)
+            st.info("Now delete these orders from Roadrunner, then run step 1 and 2 again for the rest.")
+
+        day = st.date_input("Day to look at", value=datetime.now(BEIRUT).date(), key="rb_day")
+        if st.button("1 · Find that day's fulfillments", key="rb_find"):
+            st.session_state.pop("rb_result", None)
+            with st.spinner("Reading fulfilled orders from Shopify…"):
+                try:
+                    since = datetime.combine(day, datetime.min.time(), tzinfo=BEIRUT)
+                    orders = [o for o in shopify_fulfilled_since(since)
+                              if any(since <= f["at"] < since + timedelta(days=1) for f in o["fulfillments"])]
+                    st.session_state["rb_fulfilled"] = orders
+                    st.session_state["rb_runs"] = rb_runs(orders)
+                except Exception as e:
+                    st.error(f"Couldn't read from Shopify: {e}")
+                    st.session_state.pop("rb_fulfilled", None)
+        fulfilled, runs = st.session_state.get("rb_fulfilled"), st.session_state.get("rb_runs")
+        if fulfilled is None:
+            return
+        if not runs:
+            st.info("No orders were fulfilled on that day.")
+            return
+        st.markdown(f"**{len(fulfilled)}** orders were fulfilled that day, in **{len(runs)}** run(s):")
+        labels = [f"Run {i + 1} · {r['start'].astimezone(BEIRUT):%H:%M}–{r['end'].astimezone(BEIRUT):%H:%M} · {len(r['ids'])} orders"
+                  for i, r in enumerate(runs)]
+        chosen = st.multiselect("Runs to rebalance — leave out anything fulfilled by hand", labels,
+                                default=[l for l, r in zip(labels, runs) if len(r["ids"]) >= 10], key="rb_runs_pick")
+        if st.button("2 · Analyze (changes nothing)", key="rb_analyze", disabled=not chosen):
+            with st.spinner("Loading stock and waiting orders, then working out who gets what…"):
+                try:
+                    load_inventory.clear()
+                    windows = [(runs[labels.index(l)]["start"], runs[labels.index(l)]["end"]) for l in chosen]
+                    st.session_state["rb_result"] = rb_analyze(fulfilled, fetch_shopify_orders(), load_inventory(), windows)
+                except Exception as e:
+                    st.error(f"Analysis failed: {e}")
+        res = st.session_state.get("rb_result")
+        if not res:
+            return
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Keep (still get stock)", len(res["keep"]))
+        m2.metric("Undo (lose stock)", len(res["undo"]))
+        m3.metric("Move up (old, now get stock)", len(res["move_up"]))
+        m4.metric("Still short", len(res["short"]))
+        if res["excluded"]:
+            with st.expander(f"{len(res['excluded'])} order(s) left out of the analysis"):
+                st.dataframe(pd.DataFrame([{"Order": o["name"], "Why": why} for o, why in res["excluded"]]),
+                             hide_index=True, use_container_width=True)
+        if res["stock"]:
+            st.markdown("**Inventory, per item that changes**")
+            st.dataframe(pd.DataFrame(res["stock"]), hide_index=True, use_container_width=True)
+        if res["move_up"]:
+            with st.expander(f"{len(res['move_up'])} older order(s) that would now get stock"):
+                st.dataframe(pd.DataFrame([{"Order": o["name"], "Created": o["created_at"][:10]} for o in res["move_up"]]),
+                             hide_index=True, use_container_width=True)
+        if not res["undo"]:
+            st.success("Nothing to undo — every one of that day's orders would still get its stock.")
+            return
+        undo_table = pd.DataFrame([{"Shopify order": o["name"], "Roadrunner reference": f"MHM{o['number']}",
+                                    "Created": o["created_at"][:10]} for o in res["undo"]])
+        st.markdown(f"**Orders to undo ({len(res['undo'])}), newest first** — you will delete these from Roadrunner too:")
+        st.dataframe(undo_table, hide_index=True, use_container_width=True)
+        st.download_button("Download this list", undo_table.to_csv(index=False), "orders_to_undo.csv", "text/csv", icon=":material/download:")
+        n = st.number_input("3 · How many to undo now (newest first)", min_value=1, max_value=len(res["undo"]),
+                            value=min(10, len(res["undo"])), key="rb_n")
+        ok = st.checkbox(f"I understand this cancels the Shopify fulfillment of {n} order(s) and adds their stock back to the inventory sheet",
+                         key="rb_ok")
+        if st.button(f"Undo {n} order(s)", type="primary", disabled=not ok, key="rb_go"):
+            bar = st.progress(0.0, text="Undoing…")
+            results, sheet_error, put_back = rb_undo(res["undo"][:int(n)], st.session_state.get("username", ""),
+                                                     progress=lambda f, t: bar.progress(f, text=t))
+            bar.empty()
+            st.session_state["rb_last"] = {"results": results, "sheet_error": sheet_error, "put_back": put_back}
+            st.session_state.pop("rb_result", None)
+            st.session_state.pop("rb_fulfilled", None)
+            st.rerun()
+
 def make_report(fulfillable):
     rows = []
     for o in fulfillable:
@@ -3941,6 +4215,9 @@ if page == "📦 Fulfillment":
     single_btn  = sc2.button("Fetch Order", icon=":material/search:", use_container_width=True)
 
     st.divider()
+
+    if st.session_state.role == "admin":
+        rebalance_panel()
 
     # ── Fetch orders from Shopify ──────────────────────────────────────────────
 

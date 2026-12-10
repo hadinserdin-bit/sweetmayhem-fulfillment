@@ -2245,6 +2245,33 @@ def determine_fulfillable(orders, inv):
             skipped.append(order)
     return fulfillable, skipped, working
 
+def skipped_items_summary(skipped, left_inv):
+    """Totals per item across all skipped orders. left_inv is the stock left after the orders that
+    are ready to fulfill. "Short by" is how many more units it takes to ship every skipped order."""
+    items = {}
+    for order in skipped:
+        for item in order["line_items"]:
+            if item["name"].strip() == PICKUP_ITEM_NAME:
+                continue
+            p, c, s = parse_lineitem_name(item["name"])
+            k = find_key(left_inv, p, c, s) if p and c and s else None
+            if k is not None:
+                v = left_inv[k]
+                row = items.setdefault(k, {"Product": v["product"], "Color": v["color"], "Size": v["size"],
+                                           "Needed": 0, "In stock": max(0, v["qty"]), "orders": set()})
+            else:
+                label = (p or item["name"].strip(), c or "—", s or "—")
+                row = items.setdefault(("missing",) + tuple(x.lower() for x in label), {
+                    "Product": label[0], "Color": label[1], "Size": label[2],
+                    "Needed": 0, "In stock": 0, "orders": set()})
+            row["Needed"] += item["quantity"]
+            row["orders"].add(order["name"])
+    rows = [{**{k: r[k] for k in ("Product", "Color", "Size", "Needed", "In stock")},
+             "Short by": max(0, r["Needed"] - r["In stock"]), "Orders waiting": len(r["orders"]),
+             "_orders": r["orders"]} for r in items.values()]
+    rows.sort(key=lambda r: (-r["Short by"], -r["Orders waiting"], r["Product"], r["Color"], _size_sort_key(r["Size"])))
+    return rows
+
 def recalc_inv(orig, fulfillable):
     new = deepcopy(orig)
     for order in fulfillable:
@@ -4378,6 +4405,30 @@ if page == "📦 Fulfillment":
             if not skipped:
                 st.info("No skipped orders — everything can be fulfilled!")
             else:
+                summary = skipped_items_summary(skipped, cur_inv)
+                short = [r for r in summary if r["Short by"] > 0]
+                cols = ["Product", "Color", "Size", "Needed", "In stock", "Short by", "Orders waiting"]
+                st.markdown("**What you're short on**")
+                if short:
+                    blocked = set().union(*[r["_orders"] for r in short])
+                    by_prod = {}
+                    for r in short:
+                        by_prod[r["Product"]] = by_prod.get(r["Product"], 0) + r["Short by"]
+                    st.caption(
+                        f"{len(blocked)} of {len(skipped)} skipped orders are waiting on these. "
+                        f"Short {sum(by_prod.values())} units in total: "
+                        + " · ".join(f"{p} {n}" for p, n in sorted(by_prod.items(), key=lambda x: -x[1])) + ". "
+                        "In stock = what's left after the orders ready to fulfill."
+                    )
+                    st.dataframe(pd.DataFrame(short)[cols], use_container_width=True, hide_index=True)
+                else:
+                    st.caption("Nothing is out of stock — these orders were skipped for another reason (see below).")
+                enough = [r for r in summary if r["Short by"] == 0]
+                if enough:
+                    with st.expander(f"Other items in skipped orders that you have enough of ({len(enough)})"):
+                        st.dataframe(pd.DataFrame(enough)[cols], use_container_width=True, hide_index=True)
+
+                st.markdown("**Skipped orders**")
                 rows = [{"Order #": o["name"],
                          "Date": o["created_at"][:10],
                          "Reason": o.get("skip_reason", "")}

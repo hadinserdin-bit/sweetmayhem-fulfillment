@@ -1699,6 +1699,14 @@ def _order_phone(o):
 # inventory, since nothing real is actually being shipped out for it.
 PICKUP_ITEM_NAME = "سحب"
 
+# Line items that are not products: the courier-pickup marker above and the "extension" custom item
+# (a delivery-time extension added to an order). Neither is in the inventory sheet, so they never need
+# or consume stock, and must not make an order get skipped as "Can't parse".
+NON_STOCK_ITEM_NAMES = {PICKUP_ITEM_NAME.lower(), "extension"}
+
+def is_non_stock_item(name):
+    return str(name or "").strip().lower() in NON_STOCK_ITEM_NAMES
+
 def _parse_order(o):
     items = [
         {"name": li["name"], "quantity": li.get("fulfillable_quantity", li["quantity"])}
@@ -2211,7 +2219,7 @@ def determine_fulfillable(orders, inv):
     for order in orders:
         reasons, reqs = [], {}
         for item in order["line_items"]:
-            if item["name"].strip() == PICKUP_ITEM_NAME:
+            if is_non_stock_item(item["name"]):
                 # Courier pickup marker, not a real product — doesn't need
                 # or consume any inventory, so just skip checking it.
                 continue
@@ -2249,7 +2257,7 @@ def recalc_inv(orig, fulfillable):
     new = deepcopy(orig)
     for order in fulfillable:
         for item in order["line_items"]:
-            if item["name"].strip() == PICKUP_ITEM_NAME:
+            if is_non_stock_item(item["name"]):
                 continue
             p, c, s = parse_lineitem_name(item["name"])
             if p and c and s:
@@ -2257,6 +2265,30 @@ def recalc_inv(orig, fulfillable):
                 if k:
                     new[k]["qty"] -= item["quantity"]
     return new
+
+def force_deduct(orders, inv):
+    """Inventory after force-fulfilling these orders. Every item takes whatever the sheet has, never below 0.
+    An item that is out of stock, only partly in stock, or not in the sheet at all is simply fulfilled without
+    taking the missing part. Returns (new_inv, notes) where notes[order name] lists what wasn't fully covered."""
+    working = deepcopy(inv)
+    notes = {}
+    for order in orders:
+        short = []
+        for item in order["line_items"]:
+            if is_non_stock_item(item["name"]):
+                continue
+            p, c, s = parse_lineitem_name(item["name"])
+            k = find_key(working, p, c, s) if (p and c and s) else None
+            if k is None:
+                short.append(f"{item['name']} (not in the sheet)")
+                continue
+            have = max(working[k]["qty"], 0)
+            take = min(item["quantity"], have)
+            working[k]["qty"] -= take
+            if take < item["quantity"]:
+                short.append(f"{item['name']} (took {take} of {item['quantity']})")
+        notes[order["name"]] = short
+    return working, notes
 
 # ─── Rebalance: undo fulfillments so older orders get the stock first ─────────
 # The Fulfill page gives stock out oldest-first, but only to the orders it could see. When it saw just the
@@ -2321,7 +2353,7 @@ def rb_items(order, inv):
     """{inventory key: quantity} for an order's items, skipping the courier-pickup marker."""
     out = {}
     for li in order["line_items"]:
-        if li["name"].strip() == PICKUP_ITEM_NAME:
+        if is_non_stock_item(li["name"]):
             continue
         p, c, sz = parse_lineitem_name(li["name"])
         if not p or not c or not sz:
@@ -2344,7 +2376,7 @@ def rb_analyze(fulfilled, waiting, inv, windows):
             continue
         bad = []
         for li in o["line_items"]:
-            if li["name"].strip() == PICKUP_ITEM_NAME:
+            if is_non_stock_item(li["name"]):
                 continue
             p, c, sz = parse_lineitem_name(li["name"])
             if not p or not c or not sz or find_key(inv, p, c, sz) is None:
@@ -2532,7 +2564,8 @@ def rebalance_panel():
             st.session_state.pop("rb_fulfilled", None)
             st.rerun()
 
-def make_report(fulfillable):
+def make_report(fulfillable, actions=None):
+    actions = actions or {}
     rows = []
     for o in fulfillable:
         for item in o["line_items"]:
@@ -2543,7 +2576,7 @@ def make_report(fulfillable):
                 "Phone": o.get("phone") or "MISSING",
                 "Item": item["name"],
                 "Qty": item["quantity"],
-                "Action": "Fulfill in Shopify",
+                "Action": actions.get(o["name"], "Fulfill in Shopify"),
             })
     buf = io.BytesIO()
     pd.DataFrame(rows).to_excel(buf, index=False)
@@ -4378,11 +4411,69 @@ if page == "📦 Fulfillment":
             if not skipped:
                 st.info("No skipped orders — everything can be fulfilled!")
             else:
-                rows = [{"Order #": o["name"],
+                st.caption(
+                    "Tick **Force** to fulfill a skipped order anyway. Each item takes whatever the sheet has "
+                    "(never below 0); anything out of stock or not in the sheet is just fulfilled."
+                )
+                rows = [{"Force": False,
+                         "Order #": o["name"],
                          "Date": o["created_at"][:10],
                          "Reason": o.get("skip_reason", "")}
                         for o in skipped]
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                edited = st.data_editor(
+                    pd.DataFrame(rows), use_container_width=True, hide_index=True,
+                    disabled=["Order #", "Date", "Reason"],
+                    column_config={"Force": st.column_config.CheckboxColumn("Force", default=False)},
+                    key="force_editor",
+                )
+                picked = set(edited.loc[edited["Force"], "Order #"])
+                forced = [o for o in skipped if o["name"] in picked]
+                if forced:
+                    st.warning(
+                        f"{len(forced)} order(s) selected. They take stock from the sheet as it is right now, so "
+                        "run **Fulfill These Orders** first if the normal orders should get their stock first. "
+                        "After a force fulfill, fetch again.",
+                        icon=":material/warning:",
+                    )
+                    fconfirm = st.checkbox(
+                        f"I confirm I want to FORCE fulfill {len(forced)} order(s) and take the stock that is there",
+                        key="force_confirm",
+                    )
+                    if fconfirm and st.button("Force Fulfill Selected", icon=":material/bolt:", type="primary",
+                                              use_container_width=True, key="force_btn"):
+                        with st.spinner("Re-reading the sheet…"):
+                            load_inventory.clear()
+                            live_inv = load_inventory()
+                        new_inv, notes = force_deduct(forced, live_inv)
+                        updates = [(live_inv[k]["row"], new_inv[k]["qty"])
+                                   for k in live_inv if new_inv[k]["qty"] != live_inv[k]["qty"]]
+                        try:
+                            if updates:
+                                with st.spinner("Updating inventory in Google Sheets…"):
+                                    batch_update_qty(st.session_state.ws, updates)
+                        except Exception as e:
+                            st.error(f"Inventory update failed, nothing was fulfilled: {e}")
+                            st.stop()
+                        shopify_errs = []
+                        with st.spinner("Marking orders as fulfilled in Shopify…"):
+                            for order in forced:
+                                try:
+                                    shopify_fulfill_order(order["id"])
+                                except Exception as e:
+                                    shopify_errs.append(f"{order['name']}: {e}")
+                        actions = {
+                            o["name"]: "FORCE fulfilled" + (" — not fully covered: " + "; ".join(notes[o["name"]])
+                                                            if notes[o["name"]] else " — all items in stock")
+                            for o in forced
+                        }
+                        date_str = datetime.now().strftime("%Y-%m-%d")
+                        st.session_state.update(
+                            fulfilled=True, preview_done=False,
+                            report_buf=make_report(forced, actions),
+                            report_name=f"force_fulfilled_{date_str}.xlsx",
+                            shopify_errors=shopify_errs,
+                        )
+                        st.rerun()
 
         # Tab 3 — Inventory Changes
         with tab3:

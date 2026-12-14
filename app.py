@@ -1078,23 +1078,35 @@ def rr_date_hint(last_done=None):
         icon=":material/event:",
     )
 
-def rr_file_check(file, last_done=None):
-    """Shown once a file is chosen: what dates it covers, and a warning if it looks too short."""
-    span = rr_export_span(file.getvalue(), file.name)
-    if not span:
+def rr_file_check(files, last_done=None):
+    """Shown once file(s) are chosen: what dates they cover together, and a warning if that looks too short.
+    Accepts one file or a list (Roadrunner caps an export at 500 orders, so a long range comes as several)."""
+    files = list(files) if isinstance(files, (list, tuple)) else [files]
+    spans = [(f, rr_export_span(f.getvalue(), f.name)) for f in files]
+    good = [(f, sp) for f, sp in spans if sp]
+    if not good:
         return
-    first, last, n = span
+    first = min(sp[0] for _, sp in good)
+    last = max(sp[1] for _, sp in good)
+    n = sum(sp[2] for _, sp in good)
     today, rec_start = date.today(), rr_export_start(last_done)
-    st.caption(f"This file covers orders created {first:%b} {first.day} – {last:%b} {last.day} ({n} orders).")
+    if len(files) == 1:
+        st.caption(f"This file covers orders created {first:%b} {first.day} – {last:%b} {last.day} ({n} orders).")
+    else:
+        st.caption(
+            f"These {len(files)} files together cover orders created {first:%b} {first.day} – {last:%b} {last.day} "
+            f"({n} orders): "
+            + " · ".join(f"{f.name} ({sp[2]})" if sp else f"{f.name} (unreadable)" for f, sp in spans)
+        )
     if first > rec_start + timedelta(days=4):
         st.warning(
-            f"This file starts on {first:%b} {first.day}. Orders created before that but delivered or cancelled "
-            f"recently are not in it. In Roadrunner set the date to **{rec_start:%b} {rec_start.day} – "
+            f"The earliest file starts on {first:%b} {first.day}. Orders created before that but delivered or "
+            f"cancelled recently are not in it. In Roadrunner set the date to **{rec_start:%b} {rec_start.day} – "
             f"{today:%b} {today.day}** and upload it again.",
             icon=":material/warning:",
         )
     if last < today - timedelta(days=1):
-        st.warning(f"This file ends on {last:%b} {last.day}, so newer orders are missing. Export up to today.",
+        st.warning(f"The latest file ends on {last:%b} {last.day}, so newer orders are missing. Export up to today.",
                    icon=":material/warning:")
 
 def co_status_is_cancelled(raw):
@@ -5845,21 +5857,35 @@ elif page == "✅ Mark Paid":
     except ValueError:
         mp_last_done = None
     rr_date_hint(mp_last_done)
-    mp_file = st.file_uploader("Roadrunner all-orders export (.xlsx or .csv)", type=["xlsx", "csv"], key="mp_file")
-    if mp_file is None:
+    mp_files = st.file_uploader(
+        "Roadrunner all-orders export (.xlsx or .csv). Roadrunner exports at most 500 orders at a time, so "
+        "you can choose several files and they are read together.",
+        type=["xlsx", "csv"], key="mp_file", accept_multiple_files=True,
+    )
+    if not mp_files:
         for k in ("mp_check", "mp_results", "mp_out"):
             st.session_state.pop(k, None)
         st.stop()
-    rr_file_check(mp_file, mp_last_done)
+    rr_file_check(mp_files, mp_last_done)
 
-    sig = f"{mp_file.name}:{mp_file.size}"
-    try:
-        records = parse_roadrunner_all_orders(mp_file)
-    except Exception as e:
-        st.error(f"Couldn't read that file: {e}")
-        st.stop()
+    sig = "|".join(sorted(f"{f.name}:{f.size}" for f in mp_files))
+    records, seen_ids, dupes = [], set(), 0
+    for f in mp_files:
+        try:
+            file_records = parse_roadrunner_all_orders(f)
+        except Exception as e:
+            st.error(f"Couldn't read {f.name}: {e}")
+            st.stop()
+        for r in file_records:
+            if r["order_id"] in seen_ids:
+                dupes += 1      # the same order in two files (they overlap) — count it once
+                continue
+            seen_ids.add(r["order_id"])
+            records.append(r)
+    if dupes:
+        st.caption(f"{dupes} order(s) appear in more than one file — each is counted once.")
     if not records:
-        st.warning("No orders found in that file.")
+        st.warning("No orders found in " + ("that file." if len(mp_files) == 1 else "those files."))
         st.stop()
     if st.session_state.get("mp_sig") != sig:
         st.session_state.mp_sig = sig

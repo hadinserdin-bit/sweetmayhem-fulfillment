@@ -345,6 +345,11 @@ INF_SHIP_HEADERS = ["Influencer", "Product", "Sent At"]
 PRODUCT_SEP = " + "  # a script that needs several products stores them as "Bra + Thong"
 INFLUENCER_STATUSES = ["Assigned", "Sent", "Done", "Posted"]  # Done = filmed; Posted = it has gone live
 INFLUENCER_FIRST_NUMBER = 1001
+# An influencer who writes her own script: tracked like any other video (product sent, filmed, posted), but with
+# no script to send. Each one is a placeholder entry in the Script Library with this format; the Scripts tab
+# and its PDF buttons leave them out.
+OWN_SCRIPT_FORMAT = "Own script"
+OWN_SCRIPT_TEXT = "(This influencer writes her own script — there is nothing to send.)"
 
 @st.cache_resource
 def _influencer_spreadsheet():
@@ -511,6 +516,15 @@ def assign_inf_script(number, names, campaign, by):
         get_inf_assign_ws().append_rows(rows)
         load_inf_assignments.clear()
     return added
+
+def add_inf_own_video(name, products, campaign, by):
+    """Starts tracking a video an influencer makes with her own script. Returns its video ID (1050-01)."""
+    rec = add_inf_script("Own script", PRODUCT_SEP.join(products), OWN_SCRIPT_FORMAT, OWN_SCRIPT_TEXT, by)
+    added = assign_inf_script(rec["number"], [name], campaign, by)
+    if not added:
+        delete_inf_script(rec["number"])
+        return None
+    return f"{rec['number']}-01"
 
 def _inf_find(number, name):
     return next((a for a in _inf_fresh(load_inf_assignments)
@@ -6165,7 +6179,7 @@ elif page == "🎬 Influencer Scripts":
 
     try:
         with st.spinner("Loading…"):
-            library = load_inf_library()
+            library_all = load_inf_library()
             people = load_inf_people()
             assigns = load_inf_assignments()
             inv_products = sorted({v["product"] for v in load_inventory().values()})
@@ -6190,7 +6204,8 @@ elif page == "🎬 Influencer Scripts":
     product_options = [""] + inv_products
     pill_class = {"Assigned": "rr-pill-gray", "Sent": "rr-pill-blue", "Done": "rr-pill-amber", "Posted": "rr-pill-green"}
 
-    lib_by_num = {s["number"]: s for s in library}
+    library = [s for s in library_all if s["format"] != OWN_SCRIPT_FORMAT]   # own-script placeholders aren't scripts
+    lib_by_num = {s["number"]: s for s in library_all}
     avatar_opts = sorted({s["avatar"] for s in library if s["avatar"]}, key=str.lower)
     angle_opts = sorted({s["angle"] for s in library if s["angle"]}, key=str.lower)
     # One record per assignment: the assignment's own fields over the script's.
@@ -6311,6 +6326,16 @@ elif page == "🎬 Influencer Scripts":
         ss["inf_msg"] = ("success", f"Script #{number} assigned to {name}.") if added else \
                         ("info", f"{name} already has script #{number}.")
 
+    def _add_own_video(name, prow):
+        ss = st.session_state
+        ss["inf_open_person"] = name
+        vid = add_inf_own_video(name, list(ss.get(f"inf_ov_prod_{prow}") or []),
+                                (ss.get(f"inf_ov_camp_{prow}") or "").strip(), me)
+        ss.pop(f"inf_ov_prod_{prow}", None)
+        ss.pop(f"inf_ov_camp_{prow}", None)
+        ss["inf_msg"] = ("success", f"Own-script video {vid} added for {name}.") if vid else \
+                        ("warning", "Couldn't add that video.")
+
     def _start_edit(s):
         ss = st.session_state
         n = s["number"]
@@ -6344,12 +6369,21 @@ elif page == "🎬 Influencer Scripts":
 
     def _set_status(number, name, status):
         if set_inf_status(number, name, status):
-            _toast(f"Script #{number} for {name}: " + {
-                "Sent": "marked as sent.", "Done": "marked as done.", "Posted": "marked as posted.",
-                "Assigned": "set back to not sent."}[status])
+            if _is_own(lib_by_num.get(number, {})):
+                what = {"Done": "marked as filmed.", "Posted": "marked as posted.",
+                        "Assigned": "set back to not filmed."}.get(status, "updated.")
+            else:
+                what = {"Sent": "marked as sent.", "Done": "marked as done.", "Posted": "marked as posted.",
+                        "Assigned": "set back to not sent."}[status]
+            _toast(f"Script #{number} for {name}: " + what)
 
     _STATUS_LABELS = {"Assigned": "Not sent", "Sent": "Sent", "Done": "Done", "Posted": "Posted"}
-    _STATUS_FROM_LABEL = {v: k for k, v in _STATUS_LABELS.items()}
+    # An influencer with her own script has nothing to be sent, so her video goes To film → Done → Posted.
+    _OWN_STATUS_LABELS = {"Assigned": "To film", "Sent": "To film", "Done": "Done", "Posted": "Posted"}
+    _STATUS_FROM_LABEL = {**{v: k for k, v in _STATUS_LABELS.items()}, "To film": "Assigned"}
+
+    def _is_own(r):
+        return r.get("format") == OWN_SCRIPT_FORMAT
 
     def _remember_person(name):
         # Keeps that influencer's card open when the page redraws after a click.
@@ -6386,18 +6420,26 @@ elif page == "🎬 Influencer Scripts":
             if when:
                 c[1].caption(f"{r['status']} {when[:10]}")
             key = f"{k}_s{r['row']}_{r['status']}"
-            c[2].segmented_control("Status", list(_STATUS_LABELS.values()), default=_STATUS_LABELS[r["status"]],
+            own = _is_own(r)
+            labels = _OWN_STATUS_LABELS if own else _STATUS_LABELS
+            c[2].segmented_control("Status", list(dict.fromkeys(labels.values())), default=labels[r["status"]],
                                    required=True, key=key, label_visibility="collapsed",
                                    on_change=_status_changed, args=(r["number"], r["influencer"], key))
             with c[3]:
-                _pdf_button(r, key=f"{k}_pdf{r['row']}")
+                if own:
+                    st.caption("Own script")
+                else:
+                    _pdf_button(r, key=f"{k}_pdf{r['row']}")
             if can_remove:
                 c[4].button("", icon=":material/close:", key=f"{k}_un{r['row']}", help="Take this script off her list",
                             on_click=_unassign, args=(r["number"], r["influencer"]))
 
     def _unassign(number, name):
         _remember_person(name)
-        delete_inf_assignment(number, name)
+        if _is_own(lib_by_num.get(number, {})):
+            delete_inf_script(number)       # an own-script video is its own placeholder entry: remove both
+        else:
+            delete_inf_assignment(number, name)
         st.session_state["inf_open_card"] = number
         _toast(f"Script #{number} unassigned from {name}.", icon=":material/check_circle:")
 
@@ -6517,7 +6559,7 @@ elif page == "🎬 Influencer Scripts":
 
         with st.expander(":material/add_circle: Create a new script", expanded=not library):
             with st.form("inf_script_form"):
-                st.caption(f"This will be script **#{next_inf_number(library)}**.")
+                st.caption(f"This will be script **#{next_inf_number(library_all)}**.")
                 st.text_input("Title", placeholder="e.g. Cross-Back Posture Bra — hook v1", key="inf_s_title")
                 c1, c2 = st.columns(2)
                 c1.multiselect("Product(s)", inv_products, key="inf_s_product", placeholder="Pick one or more products…",
@@ -6661,6 +6703,17 @@ elif page == "🎬 Influencer Scripts":
                                   on_click=_assign_to_person, args=(p["name"], p["row"]), use_container_width=True)
                     elif not library:
                         st.caption("Create a script in the Scripts tab to assign it.")
+                    st.markdown("**Her own script**")
+                    st.caption("For a video she writes herself — nothing to send. It's tracked like the others: "
+                               "product sent, filmed, posted.")
+                    o1, o2, o3 = st.columns([3, 2, 1.2], vertical_alignment="bottom")
+                    o1.multiselect("Products", inv_products, key=f"inf_ov_prod_{p['row']}",
+                                   placeholder="Product(s) she's making it for (optional)",
+                                   label_visibility="collapsed")
+                    o2.text_input("Campaign (optional)", key=f"inf_ov_camp_{p['row']}",
+                                  placeholder="Campaign (optional)", label_visibility="collapsed")
+                    o3.button("Add video", type="primary", icon=":material/videocam:", key=f"inf_ov_btn_{p['row']}",
+                              on_click=_add_own_video, args=(p["name"], p["row"]), use_container_width=True)
                     if is_admin:
                         _delete_button(f"inf_del_p_{p['row']}", "Delete influencer", f"influencer {p['name']}",
                                        lambda name=p["name"]: delete_inf_person(name))
@@ -6670,8 +6723,9 @@ elif page == "🎬 Influencer Scripts":
     def _tracking():
         """A fragment, so pressing Sent updates this list in place without reloading the page."""
         _flush_toast()
-        library = load_inf_library()
-        lib_by_num = {s["number"]: s for s in library}
+        library_all = load_inf_library()
+        library = [s for s in library_all if s["format"] != OWN_SCRIPT_FORMAT]
+        lib_by_num = {s["number"]: s for s in library_all}
         records = [{**lib_by_num[a["number"]], **a} for a in load_inf_assignments() if a["number"] in lib_by_num]
         if not records:
             st.info("Nothing here yet — assign a script to an influencer and it'll show up here.")

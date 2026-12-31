@@ -2797,7 +2797,6 @@ def render_shipment_table(df):
           <td class="rr-t-strong">{esc(r['Batch #'])}</td>
           <td>{esc(r['Brand'])}</td>
           <td>{fmt_date(r['Date Paid'])}</td>
-          <td>{fmt_date(r['Date Shipped'])}</td>
           <td>{esc(r['Shipment Type'])}</td>
           <td>{esc(r['Shipping Company'])}</td>
           <td class="rr-t-mono">{esc(r['Tracking #'])}</td>
@@ -2810,7 +2809,7 @@ def render_shipment_table(df):
         </tr>""")
 
     headers = [
-        "Batch #", "Brand", "Date Paid", "Date Shipped", "Shipment Type",
+        "Batch #", "Brand", "Date Paid", "Shipment Type",
         "Shipping Company", "Tracking #", "WTB Order #", "Date Received", "Status",
         "Price", "# of Cartons", "Items Ordered",
     ]
@@ -7019,9 +7018,8 @@ elif page == "🧾 Shipment Details":
                             disabled=True,
                         )
 
-                        d3, d4, d5 = st.columns(3)
+                        d3, d5 = st.columns(2)
                         d3.date_input("Date Paid", value=edit_row["Date Paid"], disabled=True)
-                        d4.date_input("Date Shipped", value=edit_row["Date Shipped"], disabled=True)
                         d5.date_input("Date Received", value=edit_row["Date Received"], disabled=True)
 
                         d6, d7, d8 = st.columns(3)
@@ -7063,9 +7061,8 @@ elif page == "🧾 Shipment Details":
                                 index=SHIPMENT_STATUS_OPTIONS.index(_status_option_default(edit_row["Status"])),
                             )
 
-                            c3, c4, c5 = st.columns(3)
+                            c3, c5 = st.columns(2)
                             f_date_paid = c3.date_input("Date Paid", value=edit_row["Date Paid"])
-                            f_date_shipped = c4.date_input("Date Shipped", value=edit_row["Date Shipped"])
                             f_date_received = c5.date_input("Date Received", value=edit_row["Date Received"])
 
                             c6, c7, c8 = st.columns(3)
@@ -7107,7 +7104,8 @@ elif page == "🧾 Shipment Details":
                                     "Batch #": edit_row["Batch #"],
                                     "Brand": f_brand.strip(),
                                     "Date Paid": f_date_paid,
-                                    "Date Shipped": f_date_shipped,
+                                    # Not shown in the app any more; keep whatever the sheet has.
+                                    "Date Shipped": edit_row["Date Shipped"],
                                     "Shipment Type": sel_ship_type,
                                     "Shipping Company": sel_ship_co,
                                     "Warehouse Address": sel_warehouse,

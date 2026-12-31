@@ -2801,6 +2801,7 @@ def render_shipment_table(df):
           <td>{esc(r['Shipment Type'])}</td>
           <td>{esc(r['Shipping Company'])}</td>
           <td class="rr-t-mono">{esc(r['Tracking #'])}</td>
+          <td class="rr-t-mono">{esc(r['WTB Order #'])}</td>
           <td>{fmt_date(r['Date Received'])}</td>
           <td><span class="rr-pill {pill_cls}">{esc(r['Status'])}</span></td>
           <td class="rr-t-num">{fmt_num(r['Price'], '$')}</td>
@@ -2810,7 +2811,7 @@ def render_shipment_table(df):
 
     headers = [
         "Batch #", "Brand", "Date Paid", "Date Shipped", "Shipment Type",
-        "Shipping Company", "Tracking #", "Date Received", "Status",
+        "Shipping Company", "Tracking #", "WTB Order #", "Date Received", "Status",
         "Price", "# of Cartons", "Items Ordered",
     ]
     num_cols = {"Price", "# of Cartons"}
@@ -3140,13 +3141,13 @@ def _options_with_current(options, current):
 @_resilient_google_call
 def load_shipments():
     ws = get_shipment_tracker_ws()
-    values = ws.get("A2:S500", value_render_option="UNFORMATTED_VALUE")
+    values = ws.get("A2:T500", value_render_option="UNFORMATTED_VALUE")
     if not values:
         return pd.DataFrame(), []
     rows, date_issues = [], []
     date_cols = [("Date Paid", 2), ("Date Shipped", 3), ("Date Received", 9)]
     for sheet_row, row in enumerate(values[1:], start=3):
-        row = row + [None] * (19 - len(row))
+        row = row + [None] * (20 - len(row))
         batch = row[0]
         if not batch:
             continue
@@ -3179,6 +3180,7 @@ def load_shipments():
             "Img ref.": row[16] or "",
             "Shopify Inventory Status": row[17] or "",
             "Marked as Ordered": row[18] or "",
+            "WTB Order #": str(row[19]).strip() if row[19] not in (None, "") else "",
             "row": sheet_row,
             "raw_status": status,
         })
@@ -3196,13 +3198,16 @@ def _shipment_row_values(fields):
         fields["raw_status"], fields["Total Items"], fields["Price"], fields["# of Cartons"],
         fields["Notes"], fields["Items Ordered"], fields["Img ref."], fields["Shopify Inventory Status"],
         fields["Marked as Ordered"],
-    ]
+    ] + ([fields["WTB Order #"]] if "WTB Order #" in fields else [])
 
 def update_shipment(row_num, fields):
     """Writes the whole row back in one call so a stale read never overwrites
     an unrelated cell."""
     ws = get_shipment_tracker_ws()
-    ws.update(f"A{row_num}:S{row_num}", [_shipment_row_values(fields)])
+    # Column T (WTB Order #) is only written when the caller passes it, so a
+    # caller that doesn't know about it can never blank it out.
+    last_col = "T" if "WTB Order #" in fields else "S"
+    ws.update(f"A{row_num}:{last_col}{row_num}", [_shipment_row_values(fields)])
     load_shipments.clear()
 
 def add_shipment(fields):
@@ -3227,6 +3232,7 @@ def _row_to_fields(row):
         "Notes": row["Notes"], "Items Ordered": row["Items Ordered"],
         "Img ref.": row["Img ref."], "Shopify Inventory Status": row["Shopify Inventory Status"],
         "Marked as Ordered": row["Marked as Ordered"],
+        "WTB Order #": row["WTB Order #"],
     }
 
 SHOPIFY_ADDED_MARKER = "Added to Shopify"
@@ -5301,6 +5307,7 @@ elif page == "📥 Purchase Orders":
                         "Img ref.": "",
                         "Shopify Inventory Status": "",
                         "Marked as Ordered": "",
+                        "WTB Order #": "",
                     })
                     if nb_line_items:
                         save_line_items(batch_name, nb_line_items)
@@ -7037,6 +7044,7 @@ elif page == "🧾 Shipment Details":
                         d11, d12 = st.columns(2)
                         d11.text_input("Shipping Mark", value=edit_row["Shipping Mark"], disabled=True)
                         d12.text_input("Img ref.", value=edit_row["Img ref."], disabled=True)
+                        st.text_input("WTB Order #", value=edit_row["WTB Order #"], disabled=True)
 
                         st.text_area("Warehouse Address", value=edit_row["Warehouse Address"], height=90, disabled=True)
                         st.text_input("Items Ordered", value=edit_row["Items Ordered"], disabled=True)
@@ -7084,6 +7092,7 @@ elif page == "🧾 Shipment Details":
                             c11, c12 = st.columns(2)
                             f_ship_mark = c11.text_input("Shipping Mark", value=edit_row["Shipping Mark"])
                             f_img_ref = c12.text_input("Img ref.", value=edit_row["Img ref."])
+                            f_wtb_order = st.text_input("WTB Order #", value=edit_row["WTB Order #"])
 
                             f_notes = st.text_area("Notes", value=edit_row["Notes"], height=90)
 
@@ -7114,6 +7123,7 @@ elif page == "🧾 Shipment Details":
                                     "Img ref.": f_img_ref.strip(),
                                     "Shopify Inventory Status": edit_row["Shopify Inventory Status"],
                                     "Marked as Ordered": edit_row["Marked as Ordered"],
+                                    "WTB Order #": f_wtb_order.strip(),
                                 })
                                 st.session_state.pop(editing_key, None)
                                 st.session_state["shipment_edit_message"] = f"Batch {edit_row['Batch #']} updated."
